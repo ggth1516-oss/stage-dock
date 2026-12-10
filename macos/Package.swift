@@ -1,0 +1,84 @@
+// swift-tools-version: 6.0
+import Foundation
+import PackageDescription
+
+let githubOwner = "ggth1516-oss"
+let localAppleKitPath = "../../../libs/apple-kit"
+let localAppleKitManifest = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .appendingPathComponent(localAppleKitPath)
+    .appendingPathComponent("Package.swift")
+    .path
+
+let appleKitDep: Package.Dependency = FileManager.default.fileExists(atPath: localAppleKitManifest)
+    ? .package(path: localAppleKitPath)
+    : .package(url: "https://github.com/\(githubOwner)/apple-kit.git", branch: "main")
+
+let package = Package(
+    name: "StageDock",
+    platforms: [.macOS(.v13)],
+    products: [
+        .library(name: "StageDockCore", targets: ["StageDockCore"]),
+        .library(name: "StageDockSystem", targets: ["StageDockSystem"]),
+        .library(name: "StageDockModules", targets: ["StageDockModules"]),
+        .library(name: "StageDockUI", targets: ["StageDockUI"]),
+        .executable(name: "StageDockApp", targets: ["StageDockApp"]),
+        .executable(name: "StageDockVerify", targets: ["StageDockVerify"])
+    ],
+    dependencies: [
+        appleKitDep
+    ],
+    targets: [
+        .target(
+            name: "StageDockCore"
+        ),
+        .target(
+            name: "StageDockSystem",
+            dependencies: [
+                "StageDockCore",
+                .product(name: "MacSystemKit", package: "apple-kit")
+            ]
+        ),
+        .target(
+            name: "StageDockModules",
+            dependencies: [
+                "StageDockCore",
+                .product(name: "LocalIPCKit", package: "apple-kit")
+            ]
+        ),
+        .target(
+            name: "StageDockUI",
+            dependencies: [
+                "StageDockCore",
+                "StageDockSystem",
+                "StageDockModules",
+                .product(name: "AppShellKit", package: "apple-kit"),
+                .product(name: "FloatingPanelKit", package: "apple-kit"),
+                .product(name: "DesignTokens", package: "apple-kit")
+            ]
+        ),
+        .executableTarget(
+            name: "StageDockApp",
+            dependencies: [
+                "StageDockCore",
+                "StageDockSystem",
+                "StageDockModules",
+                "StageDockUI",
+                .product(name: "AppShellKit", package: "apple-kit")
+            ]
+        ),
+        .executableTarget(
+            name: "StageDockVerify",
+            dependencies: [
+                "StageDockCore",
+                "StageDockSystem",
+                "StageDockModules",
+                "StageDockUI"
+            ]
+        ),
+        .testTarget(
+            name: "StageDockCoreTests",
+            dependencies: ["StageDockCore"]
+        )
+    ]
+)
