@@ -26,11 +26,16 @@ let package = Package(
         .executable(name: "StageDockVerify", targets: ["StageDockVerify"])
     ],
     dependencies: [
-        appleKitDep
+        appleKitDep,
+        .package(url: "https://github.com/phosphor-icons/swift.git", from: "2.0.0"),
+        .package(url: "https://github.com/sindresorhus/KeyboardShortcuts.git", from: "2.0.0")
     ],
     targets: [
         .target(
-            name: "StageDockCore"
+            name: "StageDockCore",
+            dependencies: [
+                .product(name: "LocalIPCKit", package: "apple-kit")
+            ]
         ),
         .target(
             name: "StageDockSystem",
@@ -54,7 +59,11 @@ let package = Package(
                 "StageDockModules",
                 .product(name: "AppShellKit", package: "apple-kit"),
                 .product(name: "FloatingPanelKit", package: "apple-kit"),
-                .product(name: "DesignTokens", package: "apple-kit")
+                .product(name: "DesignTokens", package: "apple-kit"),
+                .product(name: "MacSystemKit", package: "apple-kit"),
+                .product(name: "LocalIPCKit", package: "apple-kit"),
+                .product(name: "PhosphorSwift", package: "swift"),
+                .product(name: "KeyboardShortcuts", package: "KeyboardShortcuts")
             ]
         ),
         .executableTarget(
@@ -64,7 +73,9 @@ let package = Package(
                 "StageDockSystem",
                 "StageDockModules",
                 "StageDockUI",
-                .product(name: "AppShellKit", package: "apple-kit")
+                .product(name: "AppShellKit", package: "apple-kit"),
+                .product(name: "MacSystemKit", package: "apple-kit"),
+                .product(name: "KeyboardShortcuts", package: "KeyboardShortcuts")
             ]
         ),
         .executableTarget(
@@ -73,12 +84,17 @@ let package = Package(
                 "StageDockCore",
                 "StageDockSystem",
                 "StageDockModules",
-                "StageDockUI"
+                "StageDockUI",
+                .product(name: "LocalIPCKit", package: "apple-kit")
             ]
         ),
         .testTarget(
             name: "StageDockCoreTests",
-            dependencies: ["StageDockCore"]
+            dependencies: [
+                "StageDockCore",
+                "StageDockModules",
+                .product(name: "LocalIPCKit", package: "apple-kit")
+            ]
         )
     ]
 )
