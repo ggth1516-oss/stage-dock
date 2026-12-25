@@ -7,309 +7,167 @@ import StageDockSystem
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Represents a resolved renderable slot in the dock bar.
-public enum ResolvedDockSlot: Identifiable {
-    case app(bundleId: String, name: String, icon: NSImage?, isRunning: Bool, isActive: Bool, isDimmed: Bool, pid: pid_t?, isPinned: Bool)
-    case systemLaunchpad
-    case systemSpotlight
-    case workspace(WorkspaceDefinition)
-    case appFolder(AppFolderConfig)
-    case diskFolder(DiskFolderConfig)
-    case shelf(count: Int)
-    case trash
-    case module(ModuleTileState)
-
-    public var id: String {
-        switch self {
-        case let .app(bundleId, _, _, _, _, _, _, _): "app-\(bundleId)"
-        case .systemLaunchpad: "sys-launchpad"
-        case .systemSpotlight: "sys-spotlight"
-        case let .workspace(ws): "ws-\(ws.id)"
-        case let .appFolder(folder): "app-folder-\(folder.id)"
-        case let .diskFolder(folder): "disk-folder-\(folder.id)"
-        case .shelf: "item-shelf"
-        case .trash: "item-trash"
-        case let .module(tile): "module-\(tile.moduleId)"
-        }
-    }
-}
-
-public struct DockBarActions {
-    public var onActivateApp: (String) -> Void
-    public var onMinimizeApp: (pid_t) -> Void
-    public var onQuitApp: (pid_t) -> Void
-    public var onTogglePin: (String) -> Void
-    public var onCreateZone: () -> Void
-    public var onOpenSettings: () -> Void
-    public var onQuitStageDock: () -> Void
-    public var onLaunchpad: () -> Void
-    public var onSpotlight: () -> Void
-    public var onShowWindowPreview: (TrackedApp) -> Void
-    public var onActivateWorkspace: (WorkspaceDefinition) -> Void
-    public var onAddAppToWorkspace: (String) -> Void
-    public var onOpenAppFolder: (AppFolderConfig) -> Void
-    public var onOpenDiskFolder: (DiskFolderConfig) -> Void
-    public var onAddAppToFolder: (String, String) -> Void
-    public var onOpenShelf: () -> Void
-    public var onDropFilesToShelf: ([URL]) -> Void
-    public var onTrashFiles: ([URL]) -> Void
-    public var onEmptyTrash: () -> Void
-    public var onOpenModule: (String) -> Void
-
-    public init(
-        onActivateApp: @escaping (String) -> Void,
-        onMinimizeApp: @escaping (pid_t) -> Void,
-        onQuitApp: @escaping (pid_t) -> Void,
-        onTogglePin: @escaping (String) -> Void,
-        onCreateZone: @escaping () -> Void,
-        onOpenSettings: @escaping () -> Void,
-        onQuitStageDock: @escaping () -> Void,
-        onLaunchpad: @escaping () -> Void,
-        onSpotlight: @escaping () -> Void,
-        onShowWindowPreview: @escaping (TrackedApp) -> Void = { _ in },
-        onActivateWorkspace: @escaping (WorkspaceDefinition) -> Void = { _ in },
-        onAddAppToWorkspace: @escaping (String) -> Void = { _ in },
-        onOpenAppFolder: @escaping (AppFolderConfig) -> Void = { _ in },
-        onOpenDiskFolder: @escaping (DiskFolderConfig) -> Void = { _ in },
-        onAddAppToFolder: @escaping (String, String) -> Void = { _, _ in },
-        onOpenShelf: @escaping () -> Void = {},
-        onDropFilesToShelf: @escaping ([URL]) -> Void = { _ in },
-        onTrashFiles: @escaping ([URL]) -> Void = { _ in },
-        onEmptyTrash: @escaping () -> Void = {},
-        onOpenModule: @escaping (String) -> Void = { _ in }
-    ) {
-        self.onActivateApp = onActivateApp
-        self.onMinimizeApp = onMinimizeApp
-        self.onQuitApp = onQuitApp
-        self.onTogglePin = onTogglePin
-        self.onCreateZone = onCreateZone
-        self.onOpenSettings = onOpenSettings
-        self.onQuitStageDock = onQuitStageDock
-        self.onLaunchpad = onLaunchpad
-        self.onSpotlight = onSpotlight
-        self.onShowWindowPreview = onShowWindowPreview
-        self.onActivateWorkspace = onActivateWorkspace
-        self.onAddAppToWorkspace = onAddAppToWorkspace
-        self.onOpenAppFolder = onOpenAppFolder
-        self.onOpenDiskFolder = onOpenDiskFolder
-        self.onAddAppToFolder = onAddAppToFolder
-        self.onOpenShelf = onOpenShelf
-        self.onDropFilesToShelf = onDropFilesToShelf
-        self.onTrashFiles = onTrashFiles
-        self.onEmptyTrash = onEmptyTrash
-        self.onOpenModule = onOpenModule
-    }
-}
-
 public struct DockBarView: View {
     public let config: StageDockConfig
     public let displayConfig: DisplayDockConfig
+    public let displayScale: CGFloat
     public let runningApps: [TrackedApp]
     public let shelfCount: Int
+    public let trashCount: Int
+    public let appBadges: [String: String]
+    public let activeWorkspaceID: String?
     public let moduleTiles: [String: ModuleTileState]
     public let ephemeralTiles: [EphemeralTileEntry]
     public let availableLength: Double
+    public let isSettingsOpen: Bool
+    public let isSettingsActive: Bool
+    public let pointerState: DockPointerState
     public let actions: DockBarActions
 
-    @State private var cursorCoordinate: CGFloat?
-    @State private var hoveredSlotID: String?
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var l10n = AppLocalization.shared
+
     @State private var showOverflowPopover = false
-    @State private var folderHoverTask: Task<Void, Never>?
+    @State private var scrollOffset: CGFloat = 0
+    private let layout: DockRestingLayout
 
     public init(
         config: StageDockConfig,
         displayConfig: DisplayDockConfig,
+        displayScale: CGFloat = 2.0,
         runningApps: [TrackedApp],
         shelfCount: Int = 0,
+        trashCount: Int = 0,
+        appBadges: [String: String] = [:],
+        activeWorkspaceID: String? = nil,
         moduleTiles: [String: ModuleTileState] = [:],
         ephemeralTiles: [EphemeralTileEntry] = [],
         availableLength: Double,
+        isSettingsOpen: Bool = false,
+        isSettingsActive: Bool = false,
+        pointerState: DockPointerState = DockPointerState(),
         actions: DockBarActions
     ) {
         self.config = config
         self.displayConfig = displayConfig
+        self.displayScale = max(1.0, displayScale)
         self.runningApps = runningApps
         self.shelfCount = shelfCount
+        self.trashCount = trashCount
+        self.appBadges = appBadges
+        self.activeWorkspaceID = activeWorkspaceID
         self.moduleTiles = moduleTiles
         self.ephemeralTiles = ephemeralTiles
         self.availableLength = availableLength
+        self.isSettingsOpen = isSettingsOpen
+        self.isSettingsActive = isSettingsActive
+        self.pointerState = pointerState
         self.actions = actions
-    }
-
-    private var isVertical: Bool {
-        displayConfig.edge.isVertical
-    }
-
-    private var hasEdgeIndicators: Bool {
-        LayoutEngine.hasEdgeIndicators(for: config.indicators.mode)
-    }
-
-    private var indicatorReserve: CGFloat {
-        hasEdgeIndicators ? 10 : 0
-    }
-
-    private var resolvedBlocks: [(id: String, isSpacer: Bool, spacerMode: SpacerMode?, island: Bool, gap: Double, slots: [ResolvedDockSlot])] {
-        let pinnedBundles = Set(
-            config.blocks.flatMap { block -> [String] in
-                guard case let .zone(zone) = block else { return [] }
-                return zone.items.compactMap { item in
-                    if case let .app(bundleId) = item { return bundleId }
-                    return nil
-                }
-            }
-        )
-        let runningByBundle = Dictionary(uniqueKeysWithValues: runningApps.map { ($0.id, $0) })
-
-        var blocks: [(id: String, isSpacer: Bool, spacerMode: SpacerMode?, island: Bool, gap: Double, slots: [ResolvedDockSlot])] = []
-
-        func systemSlots() -> [ResolvedDockSlot] {
-            var list: [ResolvedDockSlot] = []
-            if config.showLaunchpadButton { list.append(.systemLaunchpad) }
-            if config.showSpotlightButton { list.append(.systemSpotlight) }
-            return list
-        }
-
-        if config.systemButtonsPlacement == .left {
-            let sys = systemSlots()
-            if !sys.isEmpty {
-                blocks.append((id: "sys-left", isSpacer: false, spacerMode: nil, island: false, gap: 6, slots: sys))
-            }
-        }
-
-        for block in config.blocks {
-            switch block {
-            case let .spacer(spacer):
-                blocks.append((id: "spacer-\(spacer.id)", isSpacer: true, spacerMode: spacer.mode, island: false, gap: 0, slots: []))
-            case let .zone(zone) where !zone.collapsed:
-                var slots: [ResolvedDockSlot] = []
-                for item in zone.items {
-                    switch item {
-                    case let .app(bundleId):
-                        let running = runningByBundle[bundleId]
-                        let icon = iconForApp(bundleId: bundleId, bundleURL: running?.bundleURL)
-                        let name = running?.name ?? appName(for: bundleId)
-                        let dimmed = config.appearance.dimMinimizedApps && isAppDimmed(running)
-                        slots.append(.app(
-                            bundleId: bundleId,
-                            name: name,
-                            icon: icon,
-                            isRunning: running != nil,
-                            isActive: running?.isActive ?? false,
-                            isDimmed: dimmed,
-                            pid: running?.pid,
-                            isPinned: true
-                        ))
-                    case .runningApps:
-                        for app in runningApps where !pinnedBundles.contains(app.id) {
-                            let icon = iconForApp(bundleId: app.id, bundleURL: app.bundleURL)
-                            let dimmed = config.appearance.dimMinimizedApps && isAppDimmed(app)
-                            slots.append(.app(
-                                bundleId: app.id,
-                                name: app.name,
-                                icon: icon,
-                                isRunning: true,
-                                isActive: app.isActive,
-                                isDimmed: dimmed,
-                                pid: app.pid,
-                                isPinned: false
-                            ))
-                        }
-                    case .workspaces:
-                        for ws in config.workspaces {
-                            slots.append(.workspace(ws))
-                        }
-                    case let .appFolder(id):
-                        if let folder = config.appFolders.first(where: { $0.id == id }) {
-                            slots.append(.appFolder(folder))
-                        }
-                    case let .diskFolder(id):
-                        if let folder = config.diskFolders.first(where: { $0.id == id }) {
-                            slots.append(.diskFolder(folder))
-                        }
-                    case .shelf:
-                        slots.append(.shelf(count: shelfCount))
-                    case .trash:
-                        slots.append(.trash)
-                    case let .module(id):
-                        let tile = moduleTiles[id] ?? ModuleTileState(moduleId: id, iconName: "cube", activityState: .idle)
-                        slots.append(.module(tile))
-                    }
-                }
-                if !slots.isEmpty {
-                    blocks.append((id: "zone-\(zone.id)", isSpacer: false, spacerMode: nil, island: zone.islandBackground, gap: zone.gap, slots: slots))
-                }
-            default:
-                break
-            }
-        }
-
-        if !ephemeralTiles.isEmpty {
-            let ephSlots = ephemeralTiles.map { ResolvedDockSlot.module($0.tile) }
-            blocks.append((id: "ephemeral-modules", isSpacer: false, spacerMode: nil, island: true, gap: 6, slots: ephSlots))
-        }
-
-        if config.systemButtonsPlacement == .trueCenter {
-            let sys = systemSlots()
-            if !sys.isEmpty {
-                let mid = blocks.count / 2
-                blocks.insert((id: "sys-center", isSpacer: false, spacerMode: nil, island: false, gap: 6, slots: sys), at: mid)
-            }
-        } else if config.systemButtonsPlacement == .right {
-            let sys = systemSlots()
-            if !sys.isEmpty {
-                blocks.append((id: "sys-right", isSpacer: false, spacerMode: nil, island: false, gap: 6, slots: sys))
-            }
-        }
-
-        return blocks
-    }
-
-    private var totalItemCount: Int {
-        resolvedBlocks.reduce(0) { $0 + $1.slots.count }
-    }
-
-    private var fixedSpacerTotal: Double {
-        resolvedBlocks.reduce(0.0) { total, block in
-            guard block.isSpacer, case let .fixed(len) = block.spacerMode else { return total }
-            return total + len
-        }
-    }
-
-    private var effectiveIconSize: Double {
-        LayoutEngine.effectiveIconSize(
-            requestedSize: config.appearance.iconSize,
-            itemCount: totalItemCount,
-            fixedSpacerTotal: fixedSpacerTotal,
-            spacing: 6,
-            padding: config.appearance.padding,
+        self.layout = DockLayoutResolver.computeRestingLayout(
+            config: config,
+            displayConfig: displayConfig,
+            runningApps: runningApps,
+            shelfCount: shelfCount,
+            trashCount: trashCount,
+            appBadges: appBadges,
+            activeWorkspaceID: activeWorkspaceID,
+            moduleTiles: moduleTiles,
+            ephemeralTiles: ephemeralTiles,
             availableLength: availableLength,
-            overflowBehavior: config.overflowBehavior
+            isSettingsOpen: isSettingsOpen,
+            isSettingsActive: isSettingsActive
         )
+    }
+
+    public static func innerMagnificationHeadroom(config: StageDockConfig, iconSize: Double) -> CGFloat {
+        DockLayoutResolver.innerMagnificationHeadroom(config: config, iconSize: iconSize)
+    }
+
+    public static func computeRestingLayout(
+        config: StageDockConfig,
+        displayConfig: DisplayDockConfig,
+        runningApps: [TrackedApp],
+        shelfCount: Int,
+        trashCount: Int = 0,
+        appBadges: [String: String] = [:],
+        activeWorkspaceID: String? = nil,
+        moduleTiles: [String: ModuleTileState],
+        ephemeralTiles: [EphemeralTileEntry],
+        availableLength: Double,
+        isSettingsOpen: Bool,
+        isSettingsActive: Bool
+    ) -> DockRestingLayout {
+        DockLayoutResolver.computeRestingLayout(
+            config: config,
+            displayConfig: displayConfig,
+            runningApps: runningApps,
+            shelfCount: shelfCount,
+            trashCount: trashCount,
+            appBadges: appBadges,
+            activeWorkspaceID: activeWorkspaceID,
+            moduleTiles: moduleTiles,
+            ephemeralTiles: ephemeralTiles,
+            availableLength: availableLength,
+            isSettingsOpen: isSettingsOpen,
+            isSettingsActive: isSettingsActive
+        )
+    }
+
+    @MainActor
+    public static func slotLabel(_ slot: ResolvedDockSlot) -> String {
+        DockLayoutResolver.slotLabel(slot)
+    }
+
+    private var isVertical: Bool { displayConfig.edge.isVertical }
+
+    private var shelfAnchorAlignment: Alignment {
+        switch displayConfig.edge {
+        case .bottom: .bottom
+        case .top: .top
+        case .left: .leading
+        case .right: .trailing
+        }
     }
 
     public var body: some View {
-        let iconSize = effectiveIconSize
+        let iconSize = layout.effectiveIconSize
         let pad = CGFloat(config.appearance.padding)
+        let innerHeadroom = layout.innerHeadroom
+        let sideHeadroom = layout.sideHeadroom
 
-        ZStack {
-            dockBackgroundLayer
-                .padding(.top, displayConfig.edge == .bottom ? 18 : 4)
-                .padding(.bottom, displayConfig.edge == .top ? 18 : 4)
-                .padding(.leading, displayConfig.edge == .right ? 18 : 4)
-                .padding(.trailing, displayConfig.edge == .left ? 18 : 4)
+        let isScroll = (config.overflowBehavior == .scroll)
+        let topPad: CGFloat = (displayConfig.edge == .bottom && !isScroll) ? innerHeadroom : (isVertical ? sideHeadroom : (displayConfig.edge == .bottom ? 0 : 4))
+        let bottomPad: CGFloat = (displayConfig.edge == .top && !isScroll) ? innerHeadroom : (isVertical ? sideHeadroom : (displayConfig.edge == .top ? 0 : 4))
+        let leadingPad: CGFloat = (displayConfig.edge == .right && !isScroll) ? innerHeadroom : (isVertical ? (displayConfig.edge == .right ? 0 : 4) : sideHeadroom)
+        let trailingPad: CGFloat = (displayConfig.edge == .left && !isScroll) ? innerHeadroom : (isVertical ? (displayConfig.edge == .left ? 0 : 4) : sideHeadroom)
 
-            overflowWrappedTrack(iconSize: iconSize, padding: pad)
-                .padding(.top, displayConfig.edge == .bottom ? 18 : 4)
-                .padding(.bottom, displayConfig.edge == .top ? 18 : 4)
-                .padding(.leading, displayConfig.edge == .right ? 18 : 4)
-                .padding(.trailing, displayConfig.edge == .left ? 18 : 4)
-        }
-        .contextMenu {
-            Button("Nowa strefa") { actions.onCreateZone() }
-            Divider()
-            Button("Ustawienia StageDock...") { actions.onOpenSettings() }
-            Button("Zakończ StageDock") { actions.onQuitStageDock() }
-        }
+        overflowWrappedTrack(iconSize: iconSize, padding: pad)
+            .background(alignment: shelfAnchorAlignment) {
+                if !layout.usesFloatingIslands {
+                    dockBackgroundLayer
+                        .frame(
+                            width: isVertical ? layout.shelfThickness : nil,
+                            height: isVertical ? nil : layout.shelfThickness
+                        )
+                        .shadow(color: .black.opacity(0.24), radius: 8, y: 2)
+                }
+            }
+            .padding(.top, topPad)
+            .padding(.bottom, bottomPad)
+            .padding(.leading, leadingPad)
+            .padding(.trailing, trailingPad)
+            .frame(
+                width: layout.panelSize.width,
+                height: layout.panelSize.height,
+                alignment: shelfAnchorAlignment
+            )
+            .contextMenu {
+                Button(l10n.t(.newZone)) { actions.onCreateZone() }
+                Divider()
+                Button(l10n.t(.stageDockSettingsEllipsis)) { actions.onOpenSettings() }
+                Button(l10n.t(.quitStageDock)) { actions.onQuitStageDock() }
+            }
     }
 
     @ViewBuilder
@@ -322,298 +180,216 @@ public struct DockBarView: View {
         case .autoShrink:
             track
         case .scroll:
+            let innerHeadroom = layout.innerHeadroom
+            let scrollHeadroomTop: CGFloat = displayConfig.edge == .bottom ? innerHeadroom : 0
+            let scrollHeadroomBottom: CGFloat = displayConfig.edge == .top ? innerHeadroom : 0
+            let scrollHeadroomLeading: CGFloat = displayConfig.edge == .right ? innerHeadroom : 0
+            let scrollHeadroomTrailing: CGFloat = displayConfig.edge == .left ? innerHeadroom : 0
+
             ScrollView(isVertical ? .vertical : .horizontal, showsIndicators: false) {
                 track
+                    .background(
+                        GeometryReader { geo in
+                            let frame = geo.frame(in: .named("StageDockScrollSpace"))
+                            let offset = isVertical ? -frame.minY : -frame.minX
+                            Color.clear
+                                .onAppear {
+                                    if abs(scrollOffset - offset) > 0.5 {
+                                        scrollOffset = offset
+                                        actions.onScrollOffsetChanged?(offset)
+                                    }
+                                }
+                                .onChange(of: offset) { newOffset in
+                                    scrollOffset = newOffset
+                                    actions.onScrollOffsetChanged?(newOffset)
+                                }
+                        }
+                    )
+                    .padding(.top, scrollHeadroomTop)
+                    .padding(.bottom, scrollHeadroomBottom)
+                    .padding(.leading, scrollHeadroomLeading)
+                    .padding(.trailing, scrollHeadroomTrailing)
             }
+            .coordinateSpace(name: "StageDockScrollSpace")
             .frame(
-                maxWidth: isVertical ? nil : CGFloat(availableLength),
-                maxHeight: isVertical ? CGFloat(availableLength) : nil
+                maxWidth: isVertical ? nil : layout.shelfMainLength,
+                maxHeight: isVertical ? layout.shelfMainLength : nil
             )
         case .chevron:
-            HStack(spacing: 4) {
+            if layout.overflowSlots.isEmpty {
                 track
-                    .frame(
-                        maxWidth: isVertical ? nil : CGFloat(availableLength) - 32,
-                        maxHeight: isVertical ? CGFloat(availableLength) - 32 : nil
-                    )
-                    .clipped()
-                Button {
-                    showOverflowPopover.toggle()
-                } label: {
-                    Ph.caretRight.regular
-                        .frame(width: 16, height: 16)
-                        .foregroundStyle(foregroundContrastColor)
-                }
-                .buttonStyle(.plain)
-                .popover(isPresented: $showOverflowPopover) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Ukryte elementy").font(.headline)
-                        ForEach(resolvedBlocks.flatMap(\.slots)) { slot in
-                            Text(slotLabel(slot)).font(.caption)
-                        }
+            } else {
+                let stack = isVertical ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+                stack {
+                    track
+                    Button { showOverflowPopover.toggle() } label: {
+                        (isVertical ? Ph.caretDown.bold : Ph.caretRight.bold)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 14, height: 14)
+                            .foregroundStyle(foregroundContrastColor)
+                            .padding(4)
+                            .contentShape(Rectangle())
                     }
-                    .padding(12)
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showOverflowPopover) { overflowPopoverContent }
                 }
             }
         }
     }
 
+    private var overflowPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(l10n.t(.hiddenItems)).font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(layout.overflowSlots) { slot in
+                        Button {
+                            showOverflowPopover = false
+                            handleTap(slot)
+                        } label: {
+                            HStack(spacing: 8) {
+                                DockSlotIconRenderer(slot: slot, config: config, size: 22, magnifiedDecodeSize: 22, displayScale: displayScale, isHovered: false)
+                                Text(Self.slotLabel(slot)).font(.callout).lineLimit(1)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(maxHeight: 280)
+        }
+        .padding(12)
+        .frame(width: 240)
+    }
+
+    private var trackHStackAlignment: VerticalAlignment { displayConfig.edge == .top ? .top : .bottom }
+    private var trackVStackAlignment: HorizontalAlignment { displayConfig.edge == .left ? .leading : .trailing }
+
     @ViewBuilder
     private func dockTrack(iconSize: Double) -> some View {
-        let layout = isVertical
-            ? AnyLayout(VStackLayout(spacing: 6))
-            : AnyLayout(HStackLayout(spacing: 6))
+        let layoutContainer = isVertical
+            ? AnyLayout(VStackLayout(alignment: trackVStackAlignment, spacing: 6))
+            : AnyLayout(HStackLayout(alignment: trackHStackAlignment, spacing: 6))
 
-        layout {
-            ForEach(resolvedBlocks, id: \.id) { block in
+        let bodyContent = layoutContainer {
+            ForEach(layout.blocks, id: \.id) { block in
                 if block.isSpacer {
                     switch block.spacerMode {
                     case .flexible:
-                        Spacer(minLength: 8)
+                        Color.clear.frame(
+                            width: isVertical ? 1 : layout.flexibleSpacerLength,
+                            height: isVertical ? layout.flexibleSpacerLength : 1
+                        )
                     case let .fixed(len):
                         Color.clear.frame(width: isVertical ? 1 : CGFloat(len), height: isVertical ? CGFloat(len) : 1)
                     case .none:
                         EmptyView()
                     }
                 } else {
-                    zoneView(slots: block.slots, gap: block.gap, island: block.island, iconSize: iconSize)
+                    zoneView(block: block, iconSize: iconSize)
                 }
             }
         }
-        .onContinuousHover { phase in
-            switch phase {
-            case let .active(location):
-                cursorCoordinate = isVertical ? location.y : location.x
-            case .ended:
-                cursorCoordinate = nil
+
+        if layout.usesFloatingIslands && !reduceTransparency {
+            if #available(macOS 26.0, *) {
+                GlassEffectContainer(spacing: 12) {
+                    bodyContent
+                }
+            } else {
+                bodyContent
             }
+        } else {
+            bodyContent
         }
     }
 
     @ViewBuilder
-    private func zoneView(slots: [ResolvedDockSlot], gap: Double, island: Bool, iconSize: Double) -> some View {
+    private func zoneView(block: ResolvedDockBlock, iconSize: Double) -> some View {
         let stack = isVertical
-            ? AnyLayout(VStackLayout(spacing: CGFloat(gap)))
-            : AnyLayout(HStackLayout(spacing: CGFloat(gap)))
+            ? AnyLayout(VStackLayout(alignment: trackVStackAlignment, spacing: CGFloat(block.gap)))
+            : AnyLayout(HStackLayout(alignment: trackHStackAlignment, spacing: CGFloat(block.gap)))
 
-        stack {
-            ForEach(slots) { slot in
-                if case let .workspace(ws) = slot {
-                    WorkspacePillView(
+        let content = stack {
+            ForEach(block.slots) { slot in
+                let effectiveScrollOffset = config.overflowBehavior == .scroll ? scrollOffset : 0
+                if case let .workspace(ws, isActive) = slot {
+                    MagnifiedWorkspaceSlotView(
                         workspace: ws,
-                        pillConfig: config.workspacePillConfig,
-                        height: CGFloat(iconSize),
-                        onActivateWorkspace: { actions.onActivateWorkspace(ws) },
-                        onFocusApp: { bundleId in actions.onActivateApp(bundleId) }
+                        isActiveWorkspace: isActive,
+                        config: config,
+                        displayConfig: displayConfig,
+                        displayScale: displayScale,
+                        baseSize: iconSize,
+                        restingCenter: layout.restingCenters[slot.id].map { $0 - effectiveScrollOffset },
+                        pointerState: pointerState,
+                        reduceMotion: reduceMotion,
+                        actions: actions
                     )
                 } else {
-                    slotView(slot, baseSize: iconSize)
+                    MagnifiedDockSlotView(
+                        slot: slot,
+                        config: config,
+                        displayConfig: displayConfig,
+                        displayScale: displayScale,
+                        baseSize: iconSize,
+                        restingCenter: layout.restingCenters[slot.id].map { $0 - effectiveScrollOffset },
+                        pointerState: pointerState,
+                        reduceMotion: reduceMotion,
+                        foregroundContrastColor: foregroundContrastColor,
+                        onTap: { handleTap(slot) },
+                        onHoverIntent: { hovering in handleHoverIntent(for: slot, hovering: hovering) },
+                        onDropProviders: { providers in handleSlotDrop(slot: slot, providers: providers) },
+                        contextMenuBuilder: { AnyView(slotContextMenu(slot)) },
+                        actions: actions
+                    )
                 }
             }
         }
-        .padding(.horizontal, island ? 8 : 0)
-        .padding(.vertical, island ? 4 : 0)
-        .background {
-            if island {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(foregroundContrastColor.opacity(0.08))
+        .padding(.horizontal, block.island ? (isVertical ? 5 : 9) : 0)
+        .padding(.vertical, block.island ? (isVertical ? 9 : 5) : 0)
+
+        let islandRadius = max(12, CGFloat(config.appearance.cornerRadius) * 0.8)
+        let islandShape = RoundedRectangle(cornerRadius: islandRadius, style: .continuous)
+
+        if layout.usesFloatingIslands {
+            if reduceTransparency {
+                content
+                    .background(islandShape.fill(Color(NSColor.windowBackgroundColor).opacity(0.95)))
+                    .overlay(islandShape.strokeBorder(Color.primary.opacity(0.18), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+            } else {
+                content
+                    .background(
+                        liquidGlassBackdrop(
+                            shape: islandShape,
+                            cornerRadius: islandRadius,
+                            tintColor: Color(stageHex: config.appearance.barColorHex),
+                            tintOpacity: max(0.03, config.appearance.opacity * 0.68),
+                            blurRadius: config.appearance.blurRadius
+                        )
+                    )
+                    .overlay(
+                        islandShape.strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.28), Color.white.opacity(0.06)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.75
+                        )
+                    )
+                    .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
             }
-        }
-    }
-
-    @ViewBuilder
-    private func slotView(_ slot: ResolvedDockSlot, baseSize: Double) -> some View {
-        let isHovered = hoveredSlotID == slot.id
-        let isActive = slotIsActive(slot)
-        let isRunning = slotIsRunning(slot)
-        let isDimmed = slotIsDimmed(slot)
-
-        GeometryReader { geo in
-            let frame = geo.frame(in: .named("dock-track"))
-            let centerCoord = isVertical ? frame.midY : frame.midX
-            let distance = cursorCoordinate.map { abs(Double($0 - centerCoord)) } ?? .infinity
-            let scale = LayoutEngine.magnificationScale(
-                distanceFromCursor: distance,
-                maxRadius: baseSize * 2.4,
-                intensity: config.appearance.magnificationIntensity,
-                enabled: config.appearance.magnificationEnabled && cursorCoordinate != nil
-            )
-            let liftOffset: CGFloat = (isActive && config.indicators.activeAppHighlight == .lift) ? -3 : 0
-
-            VStack(spacing: hasEdgeIndicators ? 3 : 0) {
-                if displayConfig.edge == .top && hasEdgeIndicators {
-                    edgeIndicatorView(isRunning: isRunning, isActive: isActive, size: baseSize)
-                }
-
-                ZStack(alignment: .topTrailing) {
-                    if config.indicators.mode == .windowsBackground && isRunning {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(foregroundContrastColor.opacity(isActive ? 0.22 : 0.10))
-                    }
-
-                    activeHighlightBackground(isActive: isActive)
-
-                    slotIconView(slot, size: baseSize, isHovered: isHovered)
-                        .opacity(isDimmed ? 0.55 : 1.0)
-
-                    badgeOverlay(for: slot)
-                }
-                .frame(width: baseSize, height: baseSize)
-                .scaleEffect(scale)
-                .offset(y: liftOffset)
-                .animation(.spring(response: 0.18, dampingFraction: 0.72), value: scale)
-
-                if displayConfig.edge != .top && hasEdgeIndicators {
-                    edgeIndicatorView(isRunning: isRunning, isActive: isActive, size: baseSize)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(
-            width: isVertical ? CGFloat(baseSize) + indicatorReserve : CGFloat(baseSize),
-            height: isVertical ? CGFloat(baseSize) : CGFloat(baseSize) + indicatorReserve
-        )
-        .onHover { hovering in
-            hoveredSlotID = hovering ? slot.id : (hoveredSlotID == slot.id ? nil : hoveredSlotID)
-            handleHoverIntent(for: slot, hovering: hovering)
-        }
-        .onTapGesture {
-            handleTap(slot)
-        }
-        .onDrag {
-            if case let .app(bundleId, _, _, _, _, _, _, _) = slot {
-                return NSItemProvider(object: "app:\(bundleId)" as NSString)
-            }
-            return NSItemProvider()
-        }
-        .onDrop(of: [.fileURL, .text], isTargeted: nil) { providers in
-            handleSlotDrop(slot: slot, providers: providers)
-        }
-        .help(slotLabel(slot))
-        .contextMenu {
-            slotContextMenu(slot)
-        }
-    }
-
-    @ViewBuilder
-    private func badgeOverlay(for slot: ResolvedDockSlot) -> some View {
-        switch slot {
-        case let .shelf(count) where count > 0:
-            Text("\(count)")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(Color.accentColor, in: Capsule())
-                .offset(x: 3, y: -3)
-        case let .module(tile) where tile.badgeText != nil && !(tile.badgeText ?? "").isEmpty:
-            Text(tile.badgeText ?? "")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(Color(hex: tile.badgeColorHex ?? "#EF4444"), in: Capsule())
-                .offset(x: 3, y: -3)
-        default:
-            EmptyView()
-        }
-    }
-
-    @ViewBuilder
-    private func slotIconView(_ slot: ResolvedDockSlot, size: Double, isHovered: Bool) -> some View {
-        let shouldDesaturate = config.appearance.monochromeMode && !(config.appearance.monochromeColorOnHover && isHovered)
-
-        Group {
-            switch slot {
-            case let .app(_, _, icon, _, _, _, _, _):
-                if let icon {
-                    Image(nsImage: icon)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                } else {
-                    Ph.appWindow.regular.resizable().aspectRatio(contentMode: .fit).padding(6).foregroundStyle(foregroundContrastColor)
-                }
-            case .systemLaunchpad:
-                Ph.squaresFour.regular.resizable().aspectRatio(contentMode: .fit).padding(7).foregroundStyle(foregroundContrastColor)
-            case .systemSpotlight:
-                Ph.magnifyingGlass.regular.resizable().aspectRatio(contentMode: .fit).padding(7).foregroundStyle(foregroundContrastColor)
-            case .workspace:
-                EmptyView()
-            case let .appFolder(folder):
-                folderIconView(colorHex: folder.colorHex, customImagePath: folder.customImagePath, isDisk: false)
-            case let .diskFolder(folder):
-                folderIconView(colorHex: folder.colorHex, customImagePath: folder.customImagePath, isDisk: true)
-            case .shelf:
-                Ph.tray.regular.resizable().aspectRatio(contentMode: .fit).padding(7).foregroundStyle(foregroundContrastColor)
-            case .trash:
-                Ph.trash.regular.resizable().aspectRatio(contentMode: .fit).padding(7).foregroundStyle(foregroundContrastColor)
-            case let .module(tile):
-                if let path = tile.iconPath, let img = NSImage(contentsOfFile: path) {
-                    Image(nsImage: img).resizable().aspectRatio(contentMode: .fit)
-                } else {
-                    Ph.cube.regular.resizable().aspectRatio(contentMode: .fit).padding(7).foregroundStyle(foregroundContrastColor)
-                }
-            }
-        }
-        .saturation(shouldDesaturate ? 0.0 : 1.0)
-    }
-
-    @ViewBuilder
-    private func folderIconView(colorHex: String, customImagePath: String?, isDisk: Bool) -> some View {
-        if let customImagePath, let img = NSImage(contentsOfFile: customImagePath) {
-            Image(nsImage: img).resizable().aspectRatio(contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 8))
+        } else if block.island {
+            content.background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(foregroundContrastColor.opacity(0.10)))
         } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(hex: colorHex).opacity(0.24))
-                if isDisk {
-                    Ph.folderOpen.regular.resizable().aspectRatio(contentMode: .fit).padding(8).foregroundStyle(Color(hex: colorHex))
-                } else {
-                    Ph.squaresFour.regular.resizable().aspectRatio(contentMode: .fit).padding(8).foregroundStyle(Color(hex: colorHex))
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func edgeIndicatorView(isRunning: Bool, isActive: Bool, size: Double) -> some View {
-        switch config.indicators.mode {
-        case .dots:
-            Circle()
-                .fill(isActive ? Color.accentColor : foregroundContrastColor.opacity(0.85))
-                .frame(width: 4, height: 4)
-                .opacity(isRunning ? 1 : 0)
-        case .pills:
-            Capsule()
-                .fill(isActive ? Color.accentColor : foregroundContrastColor.opacity(0.85))
-                .frame(width: isActive ? 14 : 8, height: 3.5)
-                .opacity(isRunning ? 1 : 0)
-        case .underline:
-            RoundedRectangle(cornerRadius: 1)
-                .fill(isActive ? Color.accentColor : foregroundContrastColor.opacity(0.7))
-                .frame(width: size * 0.55, height: 2.5)
-                .opacity(isRunning ? 1 : 0)
-        case .windowsBackground, .none:
-            EmptyView()
-        }
-    }
-
-    @ViewBuilder
-    private func activeHighlightBackground(isActive: Bool) -> some View {
-        if isActive {
-            switch config.indicators.activeAppHighlight {
-            case .none, .lift:
-                EmptyView()
-            case .pill:
-                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(foregroundContrastColor.opacity(0.14))
-            case .border:
-                RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.accentColor.opacity(0.9), lineWidth: 1.5)
-            case .glow:
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.18))
-                    .shadow(color: Color.accentColor.opacity(0.55), radius: 6)
-            }
+            content
         }
     }
 
@@ -622,215 +398,207 @@ public struct DockBarView: View {
         let radius = CGFloat(config.appearance.cornerRadius)
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
 
-        switch config.appearance.materialStyle {
-        case .liquidGlass:
+        if reduceTransparency {
+            shape.fill(Color(NSColor.windowBackgroundColor).opacity(0.95))
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.18), lineWidth: 1))
+        } else {
+            switch config.appearance.materialStyle {
+            case .liquidGlass:
+                liquidGlassBackdrop(
+                    shape: shape,
+                    cornerRadius: radius,
+                    tintColor: Color(stageHex: config.appearance.barColorHex),
+                    tintOpacity: max(0.03, config.appearance.opacity * 0.68),
+                    blurRadius: config.appearance.blurRadius
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.30), Color.white.opacity(0.07)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.75
+                    )
+                )
+            case .solid:
+                ZStack {
+                    if config.appearance.opacity < 0.99 && config.appearance.blurRadius > 0.5 {
+                        AdjustableGlassBackdropView(
+                            cornerRadius: radius,
+                            blurRadius: config.appearance.blurRadius,
+                            saturation: 1.15
+                        )
+                    }
+                    shape.fill(Color(stageHex: config.appearance.barColorHex).opacity(config.appearance.opacity))
+                }
+                .overlay(shape.strokeBorder(foregroundContrastColor.opacity(0.14), lineWidth: 1))
+            case .oled:
+                ZStack {
+                    if config.appearance.opacity < 0.99 && config.appearance.blurRadius > 0.5 {
+                        AdjustableGlassBackdropView(
+                            cornerRadius: radius,
+                            blurRadius: config.appearance.blurRadius,
+                            saturation: 1.0
+                        )
+                    }
+                    shape.fill(Color.black.opacity(config.appearance.opacity))
+                }
+                .overlay(shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func liquidGlassBackdrop(
+        shape: RoundedRectangle,
+        cornerRadius: CGFloat,
+        tintColor: Color,
+        tintOpacity: Double,
+        blurRadius: Double
+    ) -> some View {
+        if AdjustableBackdropNSView.isDynamicBackdropSupported {
+            ZStack {
+                AdjustableGlassBackdropView(
+                    cornerRadius: cornerRadius,
+                    blurRadius: blurRadius,
+                    saturation: blurRadius > 1 ? 1.35 : 1.0
+                )
+                shape.fill(tintColor.opacity(tintOpacity))
+            }
+        } else if #available(macOS 26.0, *) {
+            if blurRadius < 8 {
+                shape.fill(Color.clear)
+                    .glassEffect(.clear.tint(tintColor.opacity(tintOpacity)), in: shape)
+            } else {
+                shape.fill(Color.clear)
+                    .glassEffect(.regular.tint(tintColor.opacity(tintOpacity)), in: shape)
+            }
+        } else {
             VisualEffectGlassView()
                 .opacity(config.appearance.opacity)
                 .clipShape(shape)
-                .overlay(shape.strokeBorder(foregroundContrastColor.opacity(0.16), lineWidth: 1))
-                .shadow(color: .black.opacity(0.28), radius: 14, y: 4)
-        case .solid:
-            shape
-                .fill(Color(hex: config.appearance.barColorHex).opacity(config.appearance.opacity))
-                .overlay(shape.strokeBorder(foregroundContrastColor.opacity(0.14), lineWidth: 1))
-                .shadow(color: .black.opacity(0.28), radius: 14, y: 4)
-        case .oled:
-            shape
-                .fill(Color.black.opacity(max(0.92, config.appearance.opacity)))
-                .overlay(shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
-                .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
         }
     }
 
     private var foregroundContrastColor: Color {
         guard config.appearance.autoContrast else { return .white }
+        if reduceTransparency { return .primary }
         switch config.appearance.materialStyle {
         case .oled: return .white
         case .solid: return LayoutEngine.isLightBackground(hex: config.appearance.barColorHex) ? .black : .white
-        case .liquidGlass: return .primary
+        case .liquidGlass:
+            if config.appearance.opacity > 0.65 && LayoutEngine.isLightBackground(hex: config.appearance.barColorHex) {
+                return .black
+            }
+            return .primary
+        }
+    }
+}
+
+private struct AdjustableGlassBackdropView: NSViewRepresentable {
+    let cornerRadius: CGFloat
+    let blurRadius: Double
+    let saturation: Double
+
+    func makeNSView(context: Context) -> AdjustableBackdropNSView {
+        let view = AdjustableBackdropNSView()
+        view.update(cornerRadius: cornerRadius, blurRadius: blurRadius, saturation: saturation)
+        return view
+    }
+
+    func updateNSView(_ nsView: AdjustableBackdropNSView, context: Context) {
+        nsView.update(cornerRadius: cornerRadius, blurRadius: blurRadius, saturation: saturation)
+    }
+}
+
+@MainActor
+private final class AdjustableBackdropNSView: NSView {
+    static let isDynamicBackdropSupported: Bool = {
+        guard NSClassFromString("CABackdropLayer") is CALayer.Type,
+              let filterCls = NSClassFromString("CAFilter") as? NSObject.Type
+        else { return false }
+        return filterCls.responds(to: NSSelectorFromString("filterWithType:"))
+    }()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func makeBackingLayer() -> CALayer {
+        let layer: CALayer
+        if let backdropClass = NSClassFromString("CABackdropLayer") as? CALayer.Type {
+            layer = backdropClass.init()
+        } else {
+            layer = CALayer()
+        }
+        Self.configureBackdropLayer(layer)
+        return layer
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let layer {
+            Self.configureBackdropLayer(layer)
         }
     }
 
-    @ViewBuilder
-    private func slotContextMenu(_ slot: ResolvedDockSlot) -> some View {
-        switch slot {
-        case let .app(bundleId, _, _, isRunning, _, _, pid, _):
-            Button("Otwórz / Przywróć") { actions.onActivateApp(bundleId) }
-            if isRunning {
-                if let app = runningApps.first(where: { $0.id == bundleId }) {
-                    Button("Podgląd okien...") { actions.onShowWindowPreview(app) }
-                }
-                if let pid {
-                    Button("Minimalizuj") { actions.onMinimizeApp(pid) }
-                    Button("Zakończ") { actions.onQuitApp(pid) }
-                }
-            }
-            Divider()
-            Button("Przypnij / Odepnij") { actions.onTogglePin(bundleId) }
-            Button("Dodaj do Wspólnego Widoku") { actions.onAddAppToWorkspace(bundleId) }
-        case .trash:
-            Button("Opróżnij Kosz") { actions.onEmptyTrash() }
-        default:
-            EmptyView()
-        }
-        Divider()
-        Button("Nowa strefa") { actions.onCreateZone() }
-        Button("Ustawienia StageDock...") { actions.onOpenSettings() }
-        Button("Zakończ StageDock") { actions.onQuitStageDock() }
-    }
-
-    // MARK: - Interactions & Helpers
-
-    private func handleTap(_ slot: ResolvedDockSlot) {
-        switch slot {
-        case let .app(bundleId, _, _, isRunning, isActive, _, pid, _):
-            if isActive && config.appearance.clickToMinimize, let pid {
-                WindowActionsService.hideApp(pid: pid)
-            } else if isRunning, let app = runningApps.first(where: { $0.id == bundleId }), app.windows.count > 1 {
-                actions.onShowWindowPreview(app)
-            } else {
-                actions.onActivateApp(bundleId)
-            }
-        case .systemLaunchpad:
-            actions.onLaunchpad()
-        case .systemSpotlight:
-            actions.onSpotlight()
-        case let .workspace(ws):
-            actions.onActivateWorkspace(ws)
-        case let .appFolder(folder):
-            actions.onOpenAppFolder(folder)
-        case let .diskFolder(folder):
-            actions.onOpenDiskFolder(folder)
-        case .shelf:
-            actions.onOpenShelf()
-        case .trash:
-            if let trashURL = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first {
-                NSWorkspace.shared.open(trashURL)
-            }
-        case let .module(tile):
-            actions.onOpenModule(tile.moduleId)
+    override func layout() {
+        super.layout()
+        if let layer {
+            Self.configureBackdropLayer(layer)
         }
     }
 
-    private func handleHoverIntent(for slot: ResolvedDockSlot, hovering: Bool) {
-        folderHoverTask?.cancel()
-        guard hovering else { return }
+    func update(cornerRadius: CGFloat, blurRadius: Double, saturation: Double) {
+        guard let layer else { return }
+        Self.configureBackdropLayer(layer)
+        layer.cornerRadius = cornerRadius
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = true
+        layer.filters = Self.makeFilters(blurRadius: blurRadius, saturation: saturation)
+    }
 
-        switch slot {
-        case let .app(bundleId, _, _, isRunning, _, _, _, _) where isRunning:
-            if let app = runningApps.first(where: { $0.id == bundleId }), !app.windows.isEmpty {
-                folderHoverTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 220_000_000)
-                    guard !Task.isCancelled else { return }
-                    actions.onShowWindowPreview(app)
-                }
-            }
-        case let .diskFolder(folder) where config.shelfClipboardConfig.openFoldersOnHover:
-            let delayNs = UInt64(max(60, config.shelfClipboardConfig.hoverIntentDelayMs)) * 1_000_000
-            folderHoverTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: delayNs)
-                guard !Task.isCancelled else { return }
-                actions.onOpenDiskFolder(folder)
-            }
-        case let .appFolder(folder) where config.shelfClipboardConfig.openFoldersOnHover:
-            let delayNs = UInt64(max(60, config.shelfClipboardConfig.hoverIntentDelayMs)) * 1_000_000
-            folderHoverTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: delayNs)
-                guard !Task.isCancelled else { return }
-                actions.onOpenAppFolder(folder)
-            }
-        default:
-            break
+    private static func configureBackdropLayer(_ layer: CALayer) {
+        if layer.responds(to: NSSelectorFromString("setWindowServerAware:")) {
+            layer.setValue(true, forKey: "windowServerAware")
+        }
+        if layer.responds(to: NSSelectorFromString("setUsesGlobalGroupNamespace:")) {
+            layer.setValue(true, forKey: "usesGlobalGroupNamespace")
+        }
+        if layer.responds(to: NSSelectorFromString("setScale:")) {
+            layer.setValue(1.0, forKey: "scale")
         }
     }
 
-    private func handleSlotDrop(slot: ResolvedDockSlot, providers: [NSItemProvider]) -> Bool {
-        switch slot {
-        case let .appFolder(folder):
-            for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.text.identifier) {
-                provider.loadItem(forTypeIdentifier: UTType.text.identifier, options: nil) { item, _ in
-                    if let str = item as? String, str.hasPrefix("app:") {
-                        let bundleId = String(str.dropFirst(4))
-                        Task { @MainActor in actions.onAddAppToFolder(bundleId, folder.id) }
-                    } else if let data = item as? Data, let str = String(data: data, encoding: .utf8), str.hasPrefix("app:") {
-                        let bundleId = String(str.dropFirst(4))
-                        Task { @MainActor in actions.onAddAppToFolder(bundleId, folder.id) }
-                    }
-                }
+    private static func makeFilters(blurRadius: Double, saturation: Double) -> [Any] {
+        guard let filterCls = NSClassFromString("CAFilter") as? NSObject.Type else { return [] }
+        let selector = NSSelectorFromString("filterWithType:")
+        guard filterCls.responds(to: selector) else { return [] }
+
+        var filters: [Any] = []
+        if blurRadius > 0.2,
+           let blur = filterCls.perform(selector, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject
+        {
+            let inputKeys = (blur.value(forKey: "inputKeys") as? [String]) ?? []
+            blur.setValue(blurRadius, forKey: "inputRadius")
+            if inputKeys.contains("inputNormalizeEdges") {
+                blur.setValue(true, forKey: "inputNormalizeEdges")
             }
-            return true
-        case .shelf:
-            loadFileURLs(from: providers) { urls in
-                actions.onDropFilesToShelf(urls)
-            }
-            return true
-        case .trash:
-            loadFileURLs(from: providers) { urls in
-                actions.onTrashFiles(urls)
-            }
-            return true
-        default:
-            return false
+            filters.append(blur)
         }
-    }
-
-    private func loadFileURLs(from providers: [NSItemProvider], completion: @escaping @MainActor ([URL]) -> Void) {
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                guard let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                Task { @MainActor in completion([url]) }
-            }
+        if abs(saturation - 1.0) > 0.01,
+           let sat = filterCls.perform(selector, with: "colorSaturate")?.takeUnretainedValue() as? NSObject
+        {
+            sat.setValue(saturation, forKey: "inputAmount")
+            filters.append(sat)
         }
-    }
-
-    private func isAppDimmed(_ app: TrackedApp?) -> Bool {
-        guard let app else { return false }
-        if app.isHidden { return true }
-        return !app.windows.isEmpty && app.windows.allSatisfy(\.isMinimized)
-    }
-
-    private func slotIsActive(_ slot: ResolvedDockSlot) -> Bool {
-        if case let .app(_, _, _, _, isActive, _, _, _) = slot { return isActive }
-        return false
-    }
-
-    private func slotIsRunning(_ slot: ResolvedDockSlot) -> Bool {
-        if case let .app(_, _, _, isRunning, _, _, _, _) = slot { return isRunning }
-        if case let .module(tile) = slot { return tile.activityState != .idle }
-        return false
-    }
-
-    private func slotIsDimmed(_ slot: ResolvedDockSlot) -> Bool {
-        if case let .app(_, _, _, _, _, isDimmed, _, _) = slot { return isDimmed }
-        return false
-    }
-
-    private func slotLabel(_ slot: ResolvedDockSlot) -> String {
-        switch slot {
-        case let .app(_, name, _, _, _, _, _, _): name
-        case .systemLaunchpad: "Launchpad"
-        case .systemSpotlight: "Spotlight"
-        case let .workspace(ws): ws.name
-        case let .appFolder(folder): folder.name
-        case let .diskFolder(folder): folder.name
-        case .shelf: "Półka"
-        case .trash: "Kosz"
-        case let .module(tile): tile.subtitle ?? tile.moduleId
-        }
-    }
-
-    private func iconForApp(bundleId: String, bundleURL: URL?) -> NSImage? {
-        if let url = bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
-            return NSWorkspace.shared.icon(forFile: url.path)
-        }
-        return nil
-    }
-
-    private func appName(for bundleId: String) -> String {
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
-            return url.deletingPathExtension().lastPathComponent
-        }
-        return bundleId.components(separatedBy: ".").last ?? bundleId
+        return filters
     }
 }
 
@@ -842,21 +610,5 @@ private struct VisualEffectGlassView: NSViewRepresentable {
         view.state = .active
         return view
     }
-
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
-}
-
-private extension Color {
-    init(hex: String) {
-        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "#", with: "")
-        guard cleaned.count == 6, let value = UInt32(cleaned, radix: 16) else {
-            self = Color(red: 0.09, green: 0.09, blue: 0.11)
-            return
-        }
-        let r = Double((value >> 16) & 0xFF) / 255.0
-        let g = Double((value >> 8) & 0xFF) / 255.0
-        let b = Double(value & 0xFF) / 255.0
-        self = Color(red: r, green: g, blue: b)
-    }
 }

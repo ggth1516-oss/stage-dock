@@ -93,6 +93,8 @@ let package = Package(
             dependencies: [
                 "StageDockCore",
                 "StageDockModules",
+                "StageDockSystem",
+                "StageDockUI",
                 .product(name: "LocalIPCKit", package: "apple-kit")
             ]
         )

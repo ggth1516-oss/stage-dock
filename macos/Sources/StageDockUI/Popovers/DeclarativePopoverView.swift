@@ -1,4 +1,5 @@
 import LocalIPCKit
+import StageDockCore
 import StageDockModules
 import SwiftUI
 
@@ -6,11 +7,13 @@ import SwiftUI
 public struct DeclarativePopoverView: View {
     public let moduleId: String
     public let model: DeclarativePopoverModel
+    public let appearance: DockAppearanceConfig
     @ObservedObject public var moduleHost: ModuleHostService
 
-    public init(moduleId: String, model: DeclarativePopoverModel, moduleHost: ModuleHostService) {
+    public init(moduleId: String, model: DeclarativePopoverModel, appearance: DockAppearanceConfig = DockAppearanceConfig(), moduleHost: ModuleHostService) {
         self.moduleId = moduleId
         self.model = model
+        self.appearance = appearance
         self.moduleHost = moduleHost
     }
 
@@ -38,11 +41,7 @@ public struct DeclarativePopoverView: View {
         }
         .padding(14)
         .frame(width: 320)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-        )
+        .stageDockPopoverSurface(appearance: appearance)
     }
 
     @ViewBuilder

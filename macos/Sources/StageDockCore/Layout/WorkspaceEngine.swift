@@ -21,8 +21,20 @@ public enum WorkspaceEngine: Sendable {
             var result: [String: CGRect] = [:]
             var missing: [String] = []
             for bundleId in bundleIds {
-                if let saved = savedFrames[bundleId], saved.width >= 120, saved.height >= 80 {
-                    result[bundleId] = saved
+                if let saved = savedFrames[bundleId] {
+                    if saved.width > 0, saved.width <= 1.0, saved.height > 0, saved.height <= 1.0 {
+                        let denormalized = CGRect(
+                            x: visibleFrame.minX + saved.origin.x * visibleFrame.width,
+                            y: visibleFrame.minY + saved.origin.y * visibleFrame.height,
+                            width: max(120, saved.width * visibleFrame.width),
+                            height: max(80, saved.height * visibleFrame.height)
+                        )
+                        result[bundleId] = denormalized
+                    } else if saved.width >= 120, saved.height >= 80 {
+                        result[bundleId] = saved
+                    } else {
+                        missing.append(bundleId)
+                    }
                 } else {
                     missing.append(bundleId)
                 }

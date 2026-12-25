@@ -9,9 +9,11 @@
   "min_macos": "13.0",
   "build_system": "swiftpm",
   "package_path": "macos",
+  "icon": "assets/AppIcon.png",
   "lsui_element": false,
   "shared_assets": [],
   "info_plist": {
-    "NSPrincipalClass": "NSApplication"
+    "NSPrincipalClass": "NSApplication",
+    "NSAppleEventsUsageDescription": "StageDock uses Apple Events solely to empty the Trash and run optional system actions when explicitly requested by the user."
   }
 }

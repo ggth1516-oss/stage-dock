@@ -1,6 +1,7 @@
 import AppKit
 import LocalIPCKit
 import MacSystemKit
+import ServiceManagement
 import StageDockCore
 import StageDockModules
 import StageDockSystem
@@ -8,50 +9,87 @@ import StageDockUI
 import SwiftUI
 
 @main
-struct StageDockApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-
-    var body: some Scene {
-        Settings {
-            StageDockRootView()
-        }
+enum StageDockApplication {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let configStore = ConfigStore()
-    private let windowTracker = WindowTracker()
-    private let nativeDockController = NativeDockController()
-    private let windowGuardService = WindowGuardService()
-    private let thumbnailService = WindowThumbnailService()
-    private let lockManager = WindowLockManager()
-    private let shelfService = ShelfClipboardService()
-    private let moduleHost = ModuleHostService()
-    private let moduleRegistry = ModuleRegistryService()
-    private let popoverController = PopoverPanelController()
+    let configStore: ConfigStore
+    let windowTracker = WindowTracker()
+    let nativeDockController = NativeDockController()
+    let windowGuardService = WindowGuardService()
+    let thumbnailService = WindowThumbnailService()
+    let lockManager = WindowLockManager()
+    let shelfService: ShelfClipboardService
+    let moduleHost = ModuleHostService()
+    let moduleRegistry = ModuleRegistryService()
+    let badgeMonitor = DockBadgeMonitor()
+    let trashMonitor = TrashMonitor()
+    let dragShakeMonitor = DragShakeMonitor()
+    let popoverController = PopoverPanelController()
+    let labelBubblePanel = DockLabelBubblePanel()
 
-    private var dockPanelController: DockPanelController?
-    private var overlayController: GlobalOverlayController?
-    private var settingsWindowController: SettingsWindowController?
-    private var settingsViewModel: SettingsViewModel?
-    private var statusItem: NSStatusItem?
+    var dockPanelController: DockPanelController?
+    var overlayController: GlobalOverlayController?
+    var settingsWindowController: SettingsWindowController?
+    var settingsViewModel: SettingsViewModel?
+    var onboardingWindowController: OnboardingWindowController?
+    var iconEditorWindowController: CustomIconEditorWindowController?
+    var statusItem: NSStatusItem?
+    private var lastQuitShortcutAt: Date?
+    private var lastSyncedMinimizeEffect: WindowMinimizeEffect?
+
+    override init() {
+        let store = ConfigStore()
+        let initialConfig = store.loadOrDefault()
+        self.configStore = store
+        self.shelfService = ShelfClipboardService(
+            persistClipboardHistory: initialConfig.shelfClipboardConfig.persistClipboardHistory
+        )
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        setupMainMenu()
 
         let actions = DockBarActions(
-            onActivateApp: { bundleId in
-                WindowActionsService.activateOrLaunch(bundleId: bundleId)
+            onActivateApp: { [weak self] bundleId, hasVisibleWindows in
+                let allowHide = self?.dockPanelController?.config.appearance.clickToMinimize ?? true
+                WindowActionsService.activateOrLaunch(
+                    bundleId: bundleId,
+                    hasVisibleWindows: hasVisibleWindows,
+                    allowHideIfActive: allowHide
+                )
+            },
+            onActivateWindow: { pid, windowID in
+                WindowActionsService.focusWindow(pid: pid, windowID: windowID)
             },
             onMinimizeApp: { pid in
                 WindowActionsService.minimizeApp(pid: pid)
             },
-            onQuitApp: { pid in
-                WindowActionsService.quitApp(pid: pid)
+            onQuitApp: { pid, force in
+                if force {
+                    NSRunningApplication(processIdentifier: pid)?.forceTerminate()
+                } else {
+                    WindowActionsService.quitApp(pid: pid)
+                }
             },
             onTogglePin: { [weak self] bundleId in
                 self?.togglePin(bundleId: bundleId)
+            },
+            onPinExternalApp: { [weak self] bundleId, beforeBundleId, zoneID in
+                self?.pinExternalApp(bundleId: bundleId, beforeBundleId: beforeBundleId, zoneID: zoneID)
+            },
+            onReorderPinnedItem: { [weak self] dragged, target, zoneID in
+                self?.reorderPinnedItem(dragged, before: target, inZoneID: zoneID)
             },
             onCreateZone: { [weak self] in
                 self?.createNewZone()
@@ -59,39 +97,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onOpenSettings: { [weak self] in
                 self?.openSettings()
             },
-            onQuitStageDock: {
-                NSApp.terminate(nil)
+            onQuitStageDock: { [weak self] in
+                self?.performQuit(fromShortcut: false)
             },
-            onLaunchpad: {
-                NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Launchpad.app"))
+            onLaunchpad: { [weak self] in
+                self?.openConfiguredLaunchpad()
             },
             onSpotlight: { [weak self] in
-                self?.overlayController?.toggleCommandPalette()
+                self?.openConfiguredSpotlight()
             },
-            onShowWindowPreview: { [weak self] app in
-                self?.showWindowPreview(for: app)
+            onShowWindowPreview: { [weak self] app, slotID in
+                self?.labelBubblePanel.hide()
+                self?.showWindowPreview(for: app, slotID: slotID, autoDismissOnHover: false)
+            },
+            onHoverWindowPreview: { [weak self] app, slotID in
+                self?.labelBubblePanel.hide()
+                self?.showWindowPreview(for: app, slotID: slotID, autoDismissOnHover: true)
+            },
+            onHoverSlotChanged: { [weak self] _, hovering in
+                self?.popoverController.setSourceSlotHovered(hovering)
+            },
+            onShowHoverLabel: { [weak self] text, slotID in
+                self?.showHoverLabel(text: text, slotID: slotID)
+            },
+            onHideHoverLabel: { [weak self] in
+                self?.labelBubblePanel.hide()
             },
             onActivateWorkspace: { [weak self] ws in
                 guard let self, let panel = self.dockPanelController else { return }
+                panel.setActiveWorkspace(ws.id)
                 WorkspaceService.activate(ws, groupFocus: panel.config.workspacePillConfig.groupFocusEnabled)
             },
-            onAddAppToWorkspace: { [weak self] bundleId in
-                self?.addAppToFirstWorkspace(bundleId: bundleId)
+            onAddAppToWorkspace: { [weak self] bundleId, workspaceId in
+                self?.addAppToWorkspace(bundleId: bundleId, workspaceId: workspaceId)
             },
-            onOpenAppFolder: { [weak self] folder in
-                self?.showAppFolder(folder)
+            onOpenAppFolder: { [weak self] folder, slotID in
+                self?.labelBubblePanel.hide()
+                self?.showAppFolder(folder, slotID: slotID)
             },
-            onOpenDiskFolder: { [weak self] folder in
-                self?.showDiskFolder(folder)
+            onOpenDiskFolder: { [weak self] folder, slotID in
+                self?.labelBubblePanel.hide()
+                self?.showDiskFolder(folder, slotID: slotID)
             },
             onAddAppToFolder: { [weak self] bundleId, folderId in
                 self?.addAppToFolder(bundleId: bundleId, folderId: folderId)
             },
-            onOpenShelf: { [weak self] in
-                self?.showShelfPopover()
+            onOpenShelf: { [weak self] slotID in
+                self?.labelBubblePanel.hide()
+                self?.showShelfPopover(slotID: slotID)
             },
             onDropFilesToShelf: { [weak self] urls in
                 self?.shelfService.addShelfURLs(urls)
+            },
+            onOpenFilesWithApp: { urls, bundleId in
+                guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) else { return }
+                NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
             },
             onTrashFiles: { urls in
                 for url in urls {
@@ -104,8 +164,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     _ = try? await AppleEventRunner.run(script, language: .appleScript, timeoutSeconds: 10)
                 }
             },
-            onOpenModule: { [weak self] moduleId in
-                self?.showModulePopover(moduleId: moduleId)
+            onOpenModule: { [weak self] moduleId, slotID in
+                self?.labelBubblePanel.hide()
+                self?.showModulePopover(moduleId: moduleId, slotID: slotID)
+            },
+            onEditCustomIcon: { [weak self] slot in
+                self?.openCustomIconEditor(for: slot)
+            },
+            onShowInFinder: { url in
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            },
+            onToggleDefaultLock: { [weak self] app, mode in
+                guard let win = app.windows.first else { return }
+                self?.lockManager.toggleLock(mode, window: win)
             }
         )
 
@@ -114,20 +185,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             windowTracker: windowTracker,
             shelfService: shelfService,
             moduleHost: moduleHost,
+            badgeMonitor: badgeMonitor,
+            trashMonitor: trashMonitor,
             actions: actions
         )
+        panelController.isPopoverOpenProvider = { [weak self] in
+            self?.popoverController.isVisible ?? false
+        }
         self.dockPanelController = panelController
+        AppLocalization.shared.language = panelController.config.language
 
         let overlay = GlobalOverlayController(
             windowTracker: windowTracker,
+            thumbnailService: thumbnailService,
             shelfService: shelfService,
             moduleHost: moduleHost,
             configProvider: { [weak panelController] in
                 panelController?.config ?? .default()
             },
             onActivateWorkspace: { [weak panelController] ws in
+                panelController?.setActiveWorkspace(ws.id)
                 let groupFocus = panelController?.config.workspacePillConfig.groupFocusEnabled ?? true
                 WorkspaceService.activate(ws, groupFocus: groupFocus)
+            },
+            onPinApp: { [weak self] bundleId in
+                self?.togglePin(bundleId: bundleId)
+            },
+            onOpenSettings: { [weak self] in
+                self?.openSettings()
+            },
+            onOpenShelf: { [weak self] in
+                self?.showShelfPopover()
+            },
+            onToggleNativeDock: { [weak self] in
+                self?.toggleNativeDock()
+            },
+            onToggleStageDock: { [weak self] in
+                self?.toggleStageDockVisibility()
+            },
+            onEmptyTrash: {
+                let script = "tell application \"Finder\" to empty the trash"
+                Task.detached {
+                    _ = try? await AppleEventRunner.run(script, language: .appleScript, timeoutSeconds: 10)
+                }
             }
         )
         overlay.registerHotKeys()
@@ -140,160 +240,144 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         moduleHost.onPresentPopover = { [weak self] moduleId, model in
             self?.presentModulePopover(moduleId: moduleId, model: model)
         }
+        moduleHost.onOpenCompanion = { [weak self] moduleId in
+            self?.deliverCompanionAnchor(moduleId: moduleId, slotID: "module-\(moduleId)")
+        }
+
+        dragShakeMonitor.onShakeSummon = { [weak self] point in
+            self?.showShelfPopoverAtPoint(point)
+        }
 
         windowTracker.start()
-        shelfService.maxClipboardItems = panelController.config.shelfClipboardConfig.clipboardHistoryLimit
-        shelfService.maxShelfItems = panelController.config.shelfClipboardConfig.shelfMaxItems
-        shelfService.startClipboardMonitor()
+        lastSyncedMinimizeEffect = panelController.config.appearance.minimizeEffect
+        applyConfigToServices(panelController.config, syncMinimizeEffect: false)
 
         panelController.start()
         windowGuardService.start()
         setupStatusItem()
 
-        Task {
-            try? await moduleHost.start()
-            for record in panelController.config.installedModules where record.enabled {
-                moduleRegistry.launchModule(record, socketPath: moduleHost.socketPath)
+        if !panelController.config.hasCompletedOnboarding || CommandLine.arguments.contains("--onboarding") {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                self?.openOnboarding()
             }
+        }
+
+        Task {
+            do {
+                try await moduleHost.start()
+                for record in panelController.config.installedModules where record.enabled {
+                    moduleRegistry.launchModule(record, socketPath: moduleHost.socketPath)
+                }
+            } catch {
+                // Socket unavailable; skip launching out-of-process modules against a closed socket.
+            }
+        }
+    }
+
+    func applyConfigToServices(_ config: StageDockConfig, syncMinimizeEffect: Bool) {
+        badgeMonitor.setEnabled(config.showAppBadges)
+        dragShakeMonitor.setEnabled(config.shelfClipboardConfig.shakeToSummonShelf)
+        shelfService.maxClipboardItems = config.shelfClipboardConfig.clipboardHistoryLimit
+        shelfService.maxShelfItems = config.shelfClipboardConfig.shelfMaxItems
+        shelfService.captureScreenshotsToClipboard = config.shelfClipboardConfig.captureScreenshotsToClipboard
+        shelfService.persistClipboardHistory = config.shelfClipboardConfig.persistClipboardHistory
+        shelfService.setMonitoringEnabled(config.shelfClipboardConfig.clipboardMonitorEnabled)
+        if syncMinimizeEffect && lastSyncedMinimizeEffect != config.appearance.minimizeEffect {
+            lastSyncedMinimizeEffect = config.appearance.minimizeEffect
+            WindowActionsService.syncSystemMinimizeEffect(config.appearance.minimizeEffect.rawValue)
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        labelBubblePanel.hide()
         lockManager.stopAll()
         shelfService.stopClipboardMonitor()
+        dragShakeMonitor.stop()
+        trashMonitor.stop()
+        badgeMonitor.stop()
         moduleRegistry.terminateAll()
         windowGuardService.stop()
         dockPanelController?.stop()
         windowTracker.stop()
+        let socketPath = moduleHost.socketPath
         Task {
             await moduleHost.stop()
         }
+        try? FileManager.default.removeItem(atPath: socketPath)
     }
 
-    // MARK: - Popovers
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
 
-    private func showWindowPreview(for app: TrackedApp) {
-        guard let panelController = dockPanelController else { return }
-        let anchor = panelController.primaryAnchor()
-        popoverController.toggle(
-            anchorID: "preview-\(app.id)",
-            dockFrame: anchor.frame,
-            edge: anchor.edge
-        ) {
-            WindowPreviewPopover(
-                app: app,
-                thumbnailService: thumbnailService,
-                lockManager: lockManager,
-                onFocusWindow: { [weak self] win in
-                    self?.popoverController.close()
-                    WindowActionsService.activateOrLaunch(bundleId: win.bundleIdentifier)
-                },
-                onMinimizeWindow: { win in
-                    WindowActionsService.minimizeApp(pid: win.pid)
-                },
-                onCloseWindow: { win in
-                    WindowActionsService.quitApp(pid: win.pid)
-                },
-                onTileWindow: { win, action in
-                    WindowActionsService.tileFocusedWindow(pid: win.pid, action: action)
-                },
-                onStashToWorkspace: { [weak self] bundleId in
-                    self?.addAppToFirstWorkspace(bundleId: bundleId)
-                }
-            )
-        }
-    }
-
-    private func showAppFolder(_ folder: AppFolderConfig) {
-        guard let panelController = dockPanelController else { return }
-        let anchor = panelController.primaryAnchor()
-        popoverController.toggle(
-            anchorID: "appfolder-\(folder.id)",
-            dockFrame: anchor.frame,
-            edge: anchor.edge
-        ) {
-            AppFolderPopoverView(folder: folder) { [weak self] bundleId in
-                self?.popoverController.close()
-                WindowActionsService.activateOrLaunch(bundleId: bundleId)
-            }
-        }
-    }
-
-    private func showDiskFolder(_ folder: DiskFolderConfig) {
-        guard let panelController = dockPanelController else { return }
-        let anchor = panelController.primaryAnchor()
-        popoverController.toggle(
-            anchorID: "diskfolder-\(folder.id)",
-            dockFrame: anchor.frame,
-            edge: anchor.edge
-        ) {
-            DiskFolderPopoverView(folder: folder) { [weak self] newMode in
-                self?.updateDiskFolderMode(id: folder.id, mode: newMode)
-            }
-        }
-    }
-
-    private func showShelfPopover() {
-        guard let panelController = dockPanelController else { return }
-        let anchor = panelController.primaryAnchor()
-        popoverController.toggle(
-            anchorID: "shelf",
-            dockFrame: anchor.frame,
-            edge: anchor.edge
-        ) {
-            ShelfPopoverView(service: shelfService)
-        }
-    }
-
-    private func showModulePopover(moduleId: String) {
-        let model = moduleHost.modulePopovers[moduleId] ?? DeclarativePopoverModel(
-            title: moduleId,
-            sections: [
-                PopoverSection(rows: [
-                    .statusPill(label: "Active", colorHex: "#22C55E"),
-                    .text("Brak aktywnego widoku z modułu.")
-                ])
-            ]
+        let settingsItem = NSMenuItem(
+            title: AppLocalization.shared.t(.stageDockSettingsEllipsis),
+            action: #selector(openSettings),
+            keyEquivalent: ","
         )
-        presentModulePopover(moduleId: moduleId, model: model)
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: AppLocalization.shared.t(.quitStageDock),
+            action: #selector(quitFromShortcutOrMenu),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
-    private func presentModulePopover(moduleId: String, model: DeclarativePopoverModel) {
-        guard let panelController = dockPanelController else { return }
-        let anchor = panelController.primaryAnchor()
-        popoverController.show(
-            anchorID: "module-\(moduleId)",
-            dockFrame: anchor.frame,
-            edge: anchor.edge
-        ) {
-            DeclarativePopoverView(moduleId: moduleId, model: model, moduleHost: moduleHost)
+    private func openConfiguredLaunchpad() {
+        let mode = dockPanelController?.config.launchpadMode ?? .stageDockGrid
+        if mode == .systemApps {
+            let candidates = [
+                "/System/Applications/Apps.app",
+                "/System/Applications/Launchpad.app"
+            ]
+            for path in candidates where FileManager.default.fileExists(atPath: path) {
+                NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                return
+            }
         }
+        overlayController?.toggleAppGrid()
     }
 
-    // MARK: - Settings & Menu Bar Status Item
-
-    @objc private func openSettings() {
-        guard let panelController = dockPanelController else { return }
-        if settingsWindowController == nil {
-            let vm = SettingsViewModel(
-                config: panelController.config,
-                moduleHost: moduleHost,
-                moduleRegistry: moduleRegistry,
-                shelfService: shelfService,
-                nativeDockController: nativeDockController,
-                onConfigChanged: { [weak self] updated in
-                    self?.dockPanelController?.updateConfig(updated)
-                    self?.shelfService.maxClipboardItems = updated.shelfClipboardConfig.clipboardHistoryLimit
-                    self?.shelfService.maxShelfItems = updated.shelfClipboardConfig.shelfMaxItems
-                    self?.windowGuardService.refitSoon()
-                }
-            )
-            self.settingsViewModel = vm
-            self.settingsWindowController = SettingsWindowController(viewModel: vm)
-        } else {
-            settingsViewModel?.config = panelController.config
+    private func openConfiguredSpotlight() {
+        let mode = dockPanelController?.config.spotlightMode ?? .stageDockCommandPalette
+        if mode == .systemSpotlight {
+            let spotlightURL = URL(fileURLWithPath: "/System/Library/CoreServices/Spotlight.app")
+            if FileManager.default.fileExists(atPath: spotlightURL.path) {
+                NSWorkspace.shared.open(spotlightURL)
+                return
+            }
         }
-        settingsWindowController?.showAndFocus()
+        overlayController?.toggleCommandPalette()
     }
 
     private func setupStatusItem() {
@@ -309,10 +393,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        let l10n = AppLocalization.shared
 
         let isHidden = dockPanelController?.isDockHidden ?? false
         let toggleDock = NSMenuItem(
-            title: isHidden ? "Show StageDock" : "Hide StageDock",
+            title: l10n.t(isHidden ? .showStageDock : .hideStageDock),
             action: #selector(toggleStageDockVisibility),
             keyEquivalent: ""
         )
@@ -321,7 +406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let nativeHidden = nativeDockController.isNativeDockHidden
         let nativeDockItem = NSMenuItem(
-            title: nativeHidden ? "Restore Native macOS Dock" : "Hide Native macOS Dock",
+            title: l10n.t(nativeHidden ? .restoreNativeDock : .hideNativeDock),
             action: #selector(toggleNativeDock),
             keyEquivalent: ""
         )
@@ -329,12 +414,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(nativeDockItem)
 
         let settingsItem = NSMenuItem(
-            title: "Ustawienia StageDock...",
+            title: l10n.t(.stageDockSettingsEllipsis),
             action: #selector(openSettings),
             keyEquivalent: ","
         )
         settingsItem.target = self
         menu.addItem(settingsItem)
+
+        let onboardingItem = NSMenuItem(
+            title: l10n.t(.setupWizardEllipsis),
+            action: #selector(openOnboarding),
+            keyEquivalent: ""
+        )
+        onboardingItem.target = self
+        menu.addItem(onboardingItem)
 
         menu.addItem(.separator())
 
@@ -342,7 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let srGranted = PermissionChecker.isScreenRecordingGranted()
 
         let axItem = NSMenuItem(
-            title: "Accessibility: \(axGranted ? "Granted" : "Required (Click to Open)")",
+            title: "\(l10n.t(.accessibilityLabel)): \(l10n.t(axGranted ? .statusGranted : .statusRequiredClick))",
             action: #selector(openAccessibilitySettings),
             keyEquivalent: ""
         )
@@ -350,7 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(axItem)
 
         let srItem = NSMenuItem(
-            title: "Screen Recording: \(srGranted ? "Granted" : "Optional (Click to Open)")",
+            title: "\(l10n.t(.screenRecordingLabel)): \(l10n.t(srGranted ? .statusGranted : .statusOptionalClick))",
             action: #selector(openScreenRecordingSettings),
             keyEquivalent: ""
         )
@@ -359,7 +452,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "Quit StageDock", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: l10n.t(.quitStageDock), action: #selector(quitApp), keyEquivalent: "")
         quitItem.target = self
         menu.addItem(quitItem)
     }
@@ -376,92 +469,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             nativeDockController.hideNativeDock()
         }
+        settingsViewModel?.refreshNativeDockState()
     }
 
-    @objc private func openAccessibilitySettings() {
+    @objc func openAccessibilitySettings() {
         _ = PermissionChecker.isAccessibilityTrusted(prompt: true)
         PermissionChecker.openPrivacySettings(.accessibility)
     }
 
-    @objc private func openScreenRecordingSettings() {
+    @objc func openScreenRecordingSettings() {
         _ = PermissionChecker.requestScreenRecording()
         PermissionChecker.openPrivacySettings(.screenRecording)
     }
 
+    @objc private func quitFromShortcutOrMenu() {
+        let fromShortcut = (NSApp.currentEvent?.type == .keyDown)
+        performQuit(fromShortcut: fromShortcut)
+    }
+
     @objc private func quitApp() {
+        performQuit(fromShortcut: false)
+    }
+
+    private func performQuit(fromShortcut: Bool) {
+        let protect = dockPanelController?.config.protectQuitShortcut ?? true
+        if fromShortcut && protect {
+            let now = Date()
+            if let last = lastQuitShortcutAt, now.timeIntervalSince(last) < 1.5 {
+                NSApp.terminate(nil)
+            } else {
+                lastQuitShortcutAt = now
+                NSSound.beep()
+            }
+            return
+        }
         NSApp.terminate(nil)
-    }
-
-    // MARK: - Config Mutations
-
-    private func togglePin(bundleId: String) {
-        guard let controller = dockPanelController else { return }
-        var cfg = controller.config
-        var removed = false
-        for i in cfg.blocks.indices {
-            if case var .zone(zone) = cfg.blocks[i], zone.pinned {
-                if let idx = zone.items.firstIndex(of: .app(bundleId: bundleId)) {
-                    zone.items.remove(at: idx)
-                    cfg.blocks[i] = .zone(zone)
-                    removed = true
-                    break
-                }
-            }
-        }
-        if !removed {
-            if let firstZoneIdx = cfg.blocks.firstIndex(where: {
-                if case let .zone(z) = $0 { return z.pinned }
-                return false
-            }), case var .zone(zone) = cfg.blocks[firstZoneIdx] {
-                zone.items.append(.app(bundleId: bundleId))
-                cfg.blocks[firstZoneIdx] = .zone(zone)
-            }
-        }
-        controller.updateConfig(cfg)
-    }
-
-    private func createNewZone() {
-        guard let controller = dockPanelController else { return }
-        var cfg = controller.config
-        let newZone = DockZone(
-            id: "zone-\(UUID().uuidString.prefix(6))",
-            name: "New Zone",
-            pinned: true,
-            islandBackground: true,
-            items: []
-        )
-        cfg.blocks.append(.zone(newZone))
-        controller.updateConfig(cfg)
-    }
-
-    private func addAppToFirstWorkspace(bundleId: String) {
-        guard let controller = dockPanelController else { return }
-        var cfg = controller.config
-        if cfg.workspaces.isEmpty {
-            cfg.workspaces.append(WorkspaceDefinition(id: "ws-1", name: "Widok 1", appBundleIds: [bundleId]))
-        } else if !cfg.workspaces[0].appBundleIds.contains(bundleId) {
-            cfg.workspaces[0].appBundleIds.append(bundleId)
-        }
-        controller.updateConfig(cfg)
-    }
-
-    private func addAppToFolder(bundleId: String, folderId: String) {
-        guard let controller = dockPanelController else { return }
-        var cfg = controller.config
-        if let idx = cfg.appFolders.firstIndex(where: { $0.id == folderId }),
-           !cfg.appFolders[idx].appBundleIds.contains(bundleId)
-        {
-            cfg.appFolders[idx].appBundleIds.append(bundleId)
-            controller.updateConfig(cfg)
-        }
-    }
-
-    private func updateDiskFolderMode(id: String, mode: FolderDisplayMode) {
-        guard let controller = dockPanelController else { return }
-        var cfg = controller.config
-        if let idx = cfg.diskFolders.firstIndex(where: { $0.id == id }) {
-            cfg.diskFolders[idx].displayMode = mode
-            controller.updateConfig(cfg)
-        }
     }
 }

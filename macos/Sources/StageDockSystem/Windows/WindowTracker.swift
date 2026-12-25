@@ -11,17 +11,29 @@ private struct CGRawWindowEntry: Sendable {
     let frame: CGRect
 }
 
-/// Two-tier (`AXObserver` + off-main-actor `CGWindowList`) window and running-app tracker.
+private struct AXWindowState: Sendable {
+    let title: String
+    let isMinimized: Bool
+    let isFullScreen: Bool
+    let frame: CGRect?
+}
+
+/// Two-tier (`AXObserver` + off-main-actor `CGWindowList` & `AXUIElement`) window and running-app tracker.
+/// Includes `2.0s` Accessibility trust-polling recovery when granted after launch.
 @MainActor
 public final class WindowTracker: ObservableObject {
     @Published public private(set) var runningApps: [TrackedApp] = []
     @Published public private(set) var windows: [TrackedWindow] = []
     @Published public private(set) var focusedBundleId: String?
     @Published public private(set) var fullScreenDisplayUUIDs: Set<String> = []
+    @Published public private(set) var visibleAppKitWindowFramesByDisplayUUID: [String: [CGRect]] = [:]
+
+    private var lastKnownDisplayByWindowID: [CGWindowID: String] = [:]
 
     private var observers: [pid_t: AXObserver] = [:]
     private var workspaceTokens: [NSObjectProtocol] = []
     private var pollTask: Task<Void, Never>?
+    private var trustPollTimer: Timer?
     private var isStarted = false
 
     public init() {}
@@ -33,6 +45,8 @@ public final class WindowTracker: ObservableObject {
     public func start() {
         guard !isStarted else { return }
         isStarted = true
+
+        WindowIDResolver.applyMessagingTimeout(1.0, to: AXUIElementCreateSystemWide())
 
         let center = NSWorkspace.shared.notificationCenter
         let names: [NSNotification.Name] = [
@@ -53,6 +67,7 @@ public final class WindowTracker: ObservableObject {
         }
 
         syncObservers()
+        ensureTrustRecoveryTimerIfNeeded()
 
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -67,6 +82,8 @@ public final class WindowTracker: ObservableObject {
         isStarted = false
         pollTask?.cancel()
         pollTask = nil
+        trustPollTimer?.invalidate()
+        trustPollTimer = nil
 
         let center = NSWorkspace.shared.notificationCenter
         for token in workspaceTokens {
@@ -98,16 +115,21 @@ public final class WindowTracker: ObservableObject {
             return (uuid, axBounds)
         }
 
-        // Off-main-actor CGWindowList snapshot
-        let cgEntries: [CGRawWindowEntry] = await Task.detached(priority: .utility) {
-            Self.snapshotCGWindows()
-        }.value
+        let targetPIDs = regularApps.map(\.processIdentifier)
+        let axTrusted = PermissionChecker.isAccessibilityTrusted(prompt: false)
 
-        let axByPID = collectAXWindowStates(for: regularApps)
+        // Off-main-actor CGWindowList + external-PID AX window snapshot
+        let (cgEntries, axByPID): ([CGRawWindowEntry], [pid_t: [CGWindowID: AXWindowState]]) = await Task.detached(priority: .utility) {
+            let cg = Self.snapshotCGWindows()
+            let ax = axTrusted ? Self.collectAXWindowStatesOffMain(forPIDs: targetPIDs) : [:]
+            return (cg, ax)
+        }.value
 
         var groupedByPID: [pid_t: [TrackedWindow]] = [:]
         var allTrackedWindows: [TrackedWindow] = []
         var fullScreenDisplays: Set<String> = []
+        var visibleFramesByDisplay: [String: [CGRect]] = [:]
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
 
         let appsByPID = Dictionary(uniqueKeysWithValues: regularApps.map { ($0.processIdentifier, $0) })
 
@@ -118,10 +140,18 @@ public final class WindowTracker: ObservableObject {
                 continue
             }
             let displayUUID = Self.displayUUID(for: entry.frame, displayBounds: displayBounds)
+            if !displayUUID.isEmpty {
+                lastKnownDisplayByWindowID[entry.windowID] = displayUUID
+            }
             let axState = axByPID[entry.pid]?[entry.windowID]
+            let isMinimized = axState?.isMinimized ?? false
             let isFullScreen = axState?.isFullScreen ?? Self.isLikelyFullScreen(frame: entry.frame, displayBounds: displayBounds)
             if isFullScreen, !displayUUID.isEmpty {
                 fullScreenDisplays.insert(displayUUID)
+            }
+            if !isMinimized && !isFullScreen && !app.isHidden && !displayUUID.isEmpty {
+                let appKitFrame = DisplayGeometry.appKitRect(fromAX: entry.frame, primaryScreenHeight: primaryHeight)
+                visibleFramesByDisplay[displayUUID, default: []].append(appKitFrame)
             }
 
             let tracked = TrackedWindow(
@@ -131,26 +161,35 @@ public final class WindowTracker: ObservableObject {
                 title: axState?.title ?? entry.title,
                 frame: entry.frame,
                 displayUUID: displayUUID,
-                isMinimized: axState?.isMinimized ?? false,
+                isMinimized: isMinimized,
                 isFullScreen: isFullScreen
             )
             groupedByPID[entry.pid, default: []].append(tracked)
             allTrackedWindows.append(tracked)
         }
 
-        // Include minimized AX windows that CGWindowList on-screen-only omits
+        // Include minimized AX windows that CGWindowList on-screen-only omits, keeping their actual displayUUID
         for (pid, states) in axByPID {
             guard let app = appsByPID[pid], let bundleId = app.bundleIdentifier else { continue }
             let existingIDs = Set((groupedByPID[pid] ?? []).map(\.id))
             for (winID, state) in states where state.isMinimized && !existingIDs.contains(winID) {
-                let displayUUID = displayBounds.first?.0 ?? ""
+                let resolvedDisplayUUID: String = {
+                    if let cached = lastKnownDisplayByWindowID[winID], !cached.isEmpty {
+                        return cached
+                    }
+                    if let frame = state.frame, frame.width > 10 {
+                        let resolved = Self.displayUUID(for: frame, displayBounds: displayBounds)
+                        if !resolved.isEmpty { return resolved }
+                    }
+                    return displayBounds.first?.0 ?? ""
+                }()
                 let tracked = TrackedWindow(
                     id: winID,
                     pid: pid,
                     bundleIdentifier: bundleId,
                     title: state.title,
-                    frame: .zero,
-                    displayUUID: displayUUID,
+                    frame: state.frame ?? .zero,
+                    displayUUID: resolvedDisplayUUID,
                     isMinimized: true,
                     isFullScreen: false
                 )
@@ -158,6 +197,9 @@ public final class WindowTracker: ObservableObject {
                 allTrackedWindows.append(tracked)
             }
         }
+
+        let activeWindowIDs = Set(allTrackedWindows.map(\.id))
+        lastKnownDisplayByWindowID = lastKnownDisplayByWindowID.filter { activeWindowIDs.contains($0.key) }
 
         let newRunningApps: [TrackedApp] = regularApps.compactMap { app in
             guard let bundleId = app.bundleIdentifier else { return nil }
@@ -178,12 +220,15 @@ public final class WindowTracker: ObservableObject {
         if self.fullScreenDisplayUUIDs != fullScreenDisplays {
             self.fullScreenDisplayUUIDs = fullScreenDisplays
         }
+        if self.visibleAppKitWindowFramesByDisplayUUID != visibleFramesByDisplay {
+            self.visibleAppKitWindowFramesByDisplayUUID = visibleFramesByDisplay
+        }
         if self.runningApps != newRunningApps {
             self.runningApps = newRunningApps
         }
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Private Off-Main Helpers
 
     private nonisolated static func snapshotCGWindows() -> [CGRawWindowEntry] {
         guard let list = CGWindowListCopyWindowInfo(
@@ -212,20 +257,10 @@ public final class WindowTracker: ObservableObject {
         return entries
     }
 
-    private struct AXWindowState {
-        let title: String
-        let isMinimized: Bool
-        let isFullScreen: Bool
-    }
-
-    private func collectAXWindowStates(for apps: [NSRunningApplication]) -> [pid_t: [CGWindowID: AXWindowState]] {
-        guard PermissionChecker.isAccessibilityTrusted(prompt: false) else {
-            return [:]
-        }
-
+    private nonisolated static func collectAXWindowStatesOffMain(forPIDs pids: [pid_t]) -> [pid_t: [CGWindowID: AXWindowState]] {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
         var result: [pid_t: [CGWindowID: AXWindowState]] = [:]
-        for app in apps {
-            let pid = app.processIdentifier
+        for pid in pids where pid != selfPID {
             let appElement = AXUIElementCreateApplication(pid)
             WindowIDResolver.applyMessagingTimeout(0.5, to: appElement)
 
@@ -239,27 +274,48 @@ public final class WindowTracker: ObservableObject {
             var perApp: [CGWindowID: AXWindowState] = [:]
             for win in axWindows {
                 WindowIDResolver.applyMessagingTimeout(0.5, to: win)
-                guard let winID = WindowIDResolver.windowID(for: win) else { continue }
-                let title = Self.copyString(win, attribute: kAXTitleAttribute as CFString) ?? ""
-                let minimized = Self.copyBool(win, attribute: kAXMinimizedAttribute as CFString)
-                let fullScreen = Self.copyBool(win, attribute: "AXFullScreen" as CFString)
-                perApp[winID] = AXWindowState(title: title, isMinimized: minimized, isFullScreen: fullScreen)
+                // Validate role before calling _AXUIElementGetWindow
+                guard copyString(win, attribute: kAXRoleAttribute as CFString) == (kAXWindowRole as String),
+                      let winID = WindowIDResolver.windowID(for: win)
+                else { continue }
+                let title = copyString(win, attribute: kAXTitleAttribute as CFString) ?? ""
+                let minimized = copyBool(win, attribute: kAXMinimizedAttribute as CFString)
+                let fullScreen = copyBool(win, attribute: "AXFullScreen" as CFString)
+                let frame = minimized ? copyAXFrame(win) : nil
+                perApp[winID] = AXWindowState(title: title, isMinimized: minimized, isFullScreen: fullScreen, frame: frame)
             }
             result[pid] = perApp
         }
         return result
     }
 
-    private static func copyString(_ element: AXUIElement, attribute: CFString) -> String? {
+    private nonisolated static func copyString(_ element: AXUIElement, attribute: CFString) -> String? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute, &ref) == .success else { return nil }
         return ref as? String
     }
 
-    private static func copyBool(_ element: AXUIElement, attribute: CFString) -> Bool {
+    private nonisolated static func copyBool(_ element: AXUIElement, attribute: CFString) -> Bool {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute, &ref) == .success else { return false }
         return (ref as? NSNumber)?.boolValue ?? false
+    }
+
+    private nonisolated static func copyAXFrame(_ element: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posRef, let sizeRef,
+              CFGetTypeID(posRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID()
+        else { return nil }
+        var pos = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(unsafeDowncast(posRef, to: AXValue.self), .cgPoint, &pos),
+              AXValueGetValue(unsafeDowncast(sizeRef, to: AXValue.self), .cgSize, &size)
+        else { return nil }
+        return CGRect(origin: pos, size: size)
     }
 
     private static func displayUUID(for frame: CGRect, displayBounds: [(String, CGRect)]) -> String {
@@ -288,7 +344,27 @@ public final class WindowTracker: ObservableObject {
         }
     }
 
-    // MARK: - AXObserver
+    // MARK: - AXObserver & 2.0s Trust Recovery
+
+    private func ensureTrustRecoveryTimerIfNeeded() {
+        guard !PermissionChecker.isAccessibilityTrusted(prompt: false), trustPollTimer == nil else {
+            return
+        }
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isStarted else { return }
+                if PermissionChecker.isAccessibilityTrusted(prompt: false) {
+                    self.trustPollTimer?.invalidate()
+                    self.trustPollTimer = nil
+                    self.syncObservers()
+                    await self.refreshNow()
+                }
+            }
+        }
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        trustPollTimer = timer
+    }
 
     private func syncObservers() {
         guard PermissionChecker.isAccessibilityTrusted(prompt: false) else { return }

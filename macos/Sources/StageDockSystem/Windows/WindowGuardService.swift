@@ -13,6 +13,7 @@ public final class WindowGuardService: NSObject {
     private var observers: [pid_t: AXObserver] = [:]
     private var pendingWindows: [AXUIElement] = []
     private var flushTimer: Timer?
+    private var trustPollTimer: Timer?
     private var recentlyAdjusted: [(window: AXUIElement, date: Date)] = []
 
     public override init() {
@@ -23,8 +24,28 @@ public final class WindowGuardService: NSObject {
         guard !isRunning else { return }
         isRunning = true
 
-        guard PermissionChecker.isAccessibilityTrusted(prompt: false) else { return }
+        WindowIDResolver.applyMessagingTimeout(1.0, to: AXUIElementCreateSystemWide())
 
+        if PermissionChecker.isAccessibilityTrusted(prompt: false) {
+            attachAllAndObserve()
+        } else {
+            let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isRunning else { return }
+                    if PermissionChecker.isAccessibilityTrusted(prompt: false) {
+                        self.trustPollTimer?.invalidate()
+                        self.trustPollTimer = nil
+                        self.attachAllAndObserve()
+                    }
+                }
+            }
+            timer.tolerance = 0.5
+            RunLoop.main.add(timer, forMode: .common)
+            trustPollTimer = timer
+        }
+    }
+
+    private func attachAllAndObserve() {
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(appLaunched(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         center.addObserver(self, selector: #selector(appActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
@@ -39,6 +60,8 @@ public final class WindowGuardService: NSObject {
     public func stop() {
         guard isRunning else { return }
         isRunning = false
+        trustPollTimer?.invalidate()
+        trustPollTimer = nil
         flushTimer?.invalidate()
         flushTimer = nil
         pendingWindows.removeAll()

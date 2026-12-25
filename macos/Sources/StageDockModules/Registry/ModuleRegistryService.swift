@@ -171,10 +171,11 @@ public final class ModuleRegistryService: ObservableObject {
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
 
-        proc.terminationHandler = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.runningProcesses.removeValue(forKey: record.id)
-                self?.runningModuleIDs.remove(record.id)
+        proc.terminationHandler = { [weak self, weak proc] _ in
+            Task { @MainActor [weak self, weak proc] in
+                guard let self, let proc, self.runningProcesses[record.id] === proc else { return }
+                self.runningProcesses.removeValue(forKey: record.id)
+                self.runningModuleIDs.remove(record.id)
             }
         }
 
@@ -202,5 +203,11 @@ public final class ModuleRegistryService: ObservableObject {
         for id in Array(runningProcesses.keys) {
             terminateModule(id: id)
         }
+    }
+
+    public func uninstallModule(id: String) {
+        terminateModule(id: id)
+        let moduleDir = modulesRootDirectory.appendingPathComponent(id, isDirectory: true)
+        try? FileManager.default.removeItem(at: moduleDir)
     }
 }

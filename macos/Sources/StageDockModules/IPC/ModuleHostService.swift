@@ -65,12 +65,18 @@ public final class ModuleHostService: ObservableObject {
     public func start() async throws {
         guard !isRunning else { return }
 
-        let server = try StageDockSocketServer(socketPath: socketPath) { [weak self] request in
-            guard let self else {
-                return IPCResponse(id: request.id, error: IPCError(code: -32000, message: "Host unavailable"))
+        let server = try StageDockSocketServer(
+            socketPath: socketPath,
+            onClientDisconnected: { [weak self] moduleIDs in
+                await self?.handleClientDisconnected(moduleIDs: moduleIDs)
+            },
+            contextualHandler: { [weak self] clientID, request in
+                guard let self else {
+                    return IPCResponse(id: request.id, error: IPCError(code: -32000, message: "Host unavailable"))
+                }
+                return await self.handleRequest(request, clientID: clientID)
             }
-            return await self.handleRequest(request)
-        }
+        )
         try await server.start()
         self.server = server
         self.isRunning = true
@@ -96,14 +102,63 @@ public final class ModuleHostService: ObservableObject {
         ipcLogs.removeAll()
     }
 
+    public func sendCompanionAnchor(_ payload: AnchorHandshakePayload) {
+        appendLog(
+            direction: "OUT",
+            method: "openCompanion",
+            summary: "module=\(payload.moduleId) edge=\(payload.edge) rect=\(Int(payload.anchorRect.x)),\(Int(payload.anchorRect.y))"
+        )
+        guard let data = try? encoder.encode(payload),
+              let params = try? decoder.decode(JSONValue.self, from: data)
+        else { return }
+
+        let notification = IPCNotification(method: .openCompanion, params: params)
+        let activeServer = server
+        Task { [weak self] in
+            let delivered = await activeServer?.sendNotification(notification, toModule: payload.moduleId) ?? false
+            if !delivered {
+                self?.appendLog(direction: "SYS", method: "openCompanion", summary: "module=\(payload.moduleId) nie jest połączony")
+            }
+        }
+    }
+
     public func triggerActionButton(moduleId: String, actionId: String) {
-        appendLog(direction: "OUT", method: "actionCallback", summary: "module=\(moduleId) action=\(actionId)")
+        appendLog(direction: "OUT", method: "actionInvoked", summary: "module=\(moduleId) action=\(actionId)")
         onActionCallback?(moduleId, actionId)
+
+        let notification = IPCNotification(
+            method: .actionInvoked,
+            params: .object([
+                "moduleId": .string(moduleId),
+                "actionId": .string(actionId)
+            ])
+        )
+        let activeServer = server
+        Task { [weak self] in
+            let delivered = await activeServer?.sendNotification(notification, toModule: moduleId) ?? false
+            if !delivered {
+                self?.appendLog(direction: "SYS", method: "actionInvoked", summary: "module=\(moduleId) not connected (local callback only)")
+            }
+        }
+    }
+
+    private func handleClientDisconnected(moduleIDs: Set<String>) {
+        guard !moduleIDs.isEmpty else { return }
+        for moduleId in moduleIDs {
+            registeredModuleIDs.remove(moduleId)
+            moduleTiles.removeValue(forKey: moduleId)
+            ephemeralTiles.removeValue(forKey: moduleId)
+            ephemeralExpiryTasks.removeValue(forKey: moduleId)?.cancel()
+            modulePopovers.removeValue(forKey: moduleId)
+            spotlightItemsByModule.removeValue(forKey: moduleId)
+        }
+        let sorted = moduleIDs.sorted().joined(separator: ", ")
+        appendLog(direction: "SYS", method: "disconnect", summary: "Cleaned disconnected modules: \(sorted)")
     }
 
     // MARK: - RPC Dispatch
 
-    private func handleRequest(_ request: IPCRequest) async -> IPCResponse {
+    private func handleRequest(_ request: IPCRequest, clientID: UUID) async -> IPCResponse {
         appendLog(direction: "IN", method: request.method.rawValue, summary: "id=\(request.id)")
 
         switch request.method {
@@ -125,6 +180,7 @@ public final class ModuleHostService: ObservableObject {
                 return invalidParams(id: request.id, message: "Expected { moduleId }")
             }
             registeredModuleIDs.insert(moduleId)
+            await server?.bindModule(moduleId, toClient: clientID)
             appendLog(direction: "OUT", method: "registerModule", summary: "registered \(moduleId)")
             return IPCResponse(id: request.id, result: .object(["registered": .bool(true), "moduleId": .string(moduleId)]))
 
@@ -134,6 +190,7 @@ public final class ModuleHostService: ObservableObject {
             }
             moduleTiles[state.moduleId] = state
             registeredModuleIDs.insert(state.moduleId)
+            await server?.bindModule(state.moduleId, toClient: clientID)
             appendLog(direction: "OUT", method: "updateTile", summary: "tile=\(state.moduleId) state=\(state.activityState.rawValue)")
             return IPCResponse(id: request.id, result: .object(["updated": .bool(true)]))
 
@@ -146,6 +203,7 @@ public final class ModuleHostService: ObservableObject {
                 return invalidParams(id: request.id, message: "Expected { moduleId, popover }")
             }
             modulePopovers[moduleId] = model
+            await server?.bindModule(moduleId, toClient: clientID)
             onPresentPopover?(moduleId, model)
             appendLog(direction: "OUT", method: "presentPopover", summary: "module=\(moduleId) title=\(model.title)")
             return IPCResponse(id: request.id, result: .object(["presented": .bool(true)]))
@@ -156,6 +214,7 @@ public final class ModuleHostService: ObservableObject {
             else {
                 return invalidParams(id: request.id, message: "Expected { moduleId }")
             }
+            await server?.bindModule(moduleId, toClient: clientID)
             onOpenCompanion?(moduleId)
             appendLog(direction: "OUT", method: "openCompanion", summary: "module=\(moduleId)")
             return IPCResponse(id: request.id, result: .object(["opened": .bool(true)]))
@@ -178,6 +237,7 @@ public final class ModuleHostService: ObservableObject {
 
             let expiresAt = Date().addingTimeInterval(ttlSeconds)
             ephemeralTiles[tile.moduleId] = EphemeralTileEntry(tile: tile, expiresAt: expiresAt)
+            await server?.bindModule(tile.moduleId, toClient: clientID)
             ephemeralExpiryTasks[tile.moduleId]?.cancel()
             ephemeralExpiryTasks[tile.moduleId] = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(ttlSeconds * 1_000_000_000))
@@ -198,8 +258,12 @@ public final class ModuleHostService: ObservableObject {
                 return invalidParams(id: request.id, message: "Expected { moduleId, items }")
             }
             spotlightItemsByModule[moduleId] = items
+            await server?.bindModule(moduleId, toClient: clientID)
             appendLog(direction: "OUT", method: "registerSpotlightItems", summary: "module=\(moduleId) count=\(items.count)")
             return IPCResponse(id: request.id, result: .object(["count": .int(items.count)]))
+
+        case .actionInvoked:
+            return invalidParams(id: request.id, message: "actionInvoked is a host-to-module notification")
         }
     }
 
